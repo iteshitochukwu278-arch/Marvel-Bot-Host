@@ -24,6 +24,7 @@ import hashlib
 import json
 import logging
 import sqlite3
+import re
 import threading
 from datetime import datetime
 from urllib.parse import urlsplit, unquote, parse_qs
@@ -114,6 +115,7 @@ class CustomerDBs:
                 slot['host'] = urlsplit(u).hostname or 'mongodb'
             self.slots.append(slot)
         self._lock = threading.RLock()
+        self.extra_load = None        # optional callable -> {slot_key: count} (fleet bots using a server)
         self._mongo_clients = {}
         self._provisioned = set()
         self._errors = {}
@@ -148,6 +150,14 @@ class CustomerDBs:
             i = self._index_of(key)
             if i is not None:
                 load[i] += 1
+        if self.extra_load:
+            try:
+                for key, count in (self.extra_load() or {}).items():
+                    i = self._index_of(key)
+                    if i is not None:
+                        load[i] += int(count)
+            except Exception as e:
+                log.warning(f"extra load count failed: {e}")
         return load
 
     def assigned_index(self, uid):
@@ -210,7 +220,7 @@ class CustomerDBs:
         return None
 
     def usage(self):
-        """[(label, customers_on_server, max_or_0), ...] for every server, in round-robin order."""
+        """[(label, customers_and_bots_on_server, max_or_0), ...] for every server, in round-robin order."""
         with self._lock:
             c = self._conn()
             try:
@@ -276,17 +286,30 @@ class CustomerDBs:
     def _password(self, idx, uid):
         s = self.slots[idx]
         key = f"{self.secret}|{s['host']}|{s.get('user', '')}|{s.get('password', '')}".encode()
-        return hmac.new(key, f"cust:{int(uid)}".encode(), hashlib.sha256).hexdigest()[:32]
+        seed = uid if isinstance(uid, str) else f"cust:{int(uid)}"      # "bot:<id>" for fleet bots
+        return hmac.new(key, seed.encode(), hashlib.sha256).hexdigest()[:32]
+
+    @staticmethod
+    def _bot_key(bot_id):
+        if not re.fullmatch(r'[a-f0-9]{12}', str(bot_id or '')):
+            raise ValueError('invalid bot id')
+        return f"bot:{bot_id}"
+
+    def _name(self, who):
+        """Database / login name: cust_<telegram id> for a customer, bot_<bot id> for a fleet bot."""
+        if isinstance(who, str) and who.startswith('bot:'):
+            return f"bot_{who[4:]}"
+        return self.db_name(who)
 
     # ------------------------------------------------------------------ MongoDB
     def _mongo_env(self, uid, idx):
         uri = self.slots[idx]['url']
-        db = self.db_name(uid)
+        db = self._name(uid)
         return {'MONGO_URI': uri, 'MONGODB_URI': uri, 'MONGO_URL': uri, 'MONGO_DB_NAME': db}, uri
 
     def _dump_mongo(self, uid, idx):
         from bson import json_util
-        db = self._mongo_client(idx)[self.db_name(uid)]
+        db = self._mongo_client(idx)[self._name(uid)]
         names = [n for n in db.list_collection_names() if not n.startswith('system.')]
         if not names:
             return None
@@ -303,15 +326,15 @@ class CustomerDBs:
             cols[name] = docs
             if truncated:
                 break
-        return json.dumps({'database': self.db_name(uid), 'exported_at': datetime.utcnow().isoformat() + 'Z',
+        return json.dumps({'database': self._name(uid), 'exported_at': datetime.utcnow().isoformat() + 'Z',
                            'truncated': truncated, 'collections': cols}, indent=2).encode()
 
     # ------------------------------------------------------------------ MySQL
     def _provision_mysql(self, uid, idx):
-        key = (idx, int(uid))
+        key = (idx, self._name(uid))
         if key in self._provisioned:
             return
-        db, user, pw = self.db_name(uid), self.db_name(uid), self._password(idx, uid)
+        db, user, pw = self._name(uid), self._name(uid), self._password(idx, uid)
         conn = self._mysql_connect(idx)
         try:
             with conn.cursor() as cur:
@@ -326,7 +349,7 @@ class CustomerDBs:
     def _mysql_env(self, uid, idx):
         self._provision_mysql(uid, idx)
         s = self.slots[idx]
-        db, pw = self.db_name(uid), self._password(idx, uid)
+        db, pw = self._name(uid), self._password(idx, uid)
         url = f"mysql://{db}:{pw}@{s['host']}:{s['port']}/{db}" + ('?ssl=true' if s['ssl'] else '')
         env = {'MYSQL_HOST': s['host'], 'MYSQL_PORT': str(s['port']), 'MYSQL_USER': db, 'MYSQL_PASSWORD': pw,
                'MYSQL_DATABASE': db, 'MYSQL_URL': url}
@@ -335,7 +358,7 @@ class CustomerDBs:
         return env, url
 
     def _dump_mysql(self, uid, idx):
-        db = self.db_name(uid)
+        db = self._name(uid)
         conn = self._mysql_connect(idx)
         try:
             with conn.cursor() as cur:
@@ -382,11 +405,11 @@ class CustomerDBs:
 
     # ------------------------------------------------------------------ PostgreSQL
     def _provision_pg(self, uid, idx):
-        key = (idx, int(uid))
+        key = (idx, self._name(uid))
         if key in self._provisioned:
             return
         from psycopg2 import sql
-        name, pw = self.db_name(uid), self._password(idx, uid)
+        name, pw = self._name(uid), self._password(idx, uid)
         conn = self._pg_connect(idx)
         try:
             with conn.cursor() as cur:
@@ -413,7 +436,7 @@ class CustomerDBs:
     def _pg_env(self, uid, idx):
         self._provision_pg(uid, idx)
         s = self.slots[idx]
-        name, pw = self.db_name(uid), self._password(idx, uid)
+        name, pw = self._name(uid), self._password(idx, uid)
         url = f"postgresql://{name}:{pw}@{s['host']}:{s['port']}/{name}" + (f"?{s['query']}" if s['query'] else '')
         env = {'POSTGRES_URL': url, 'POSTGRESQL_URL': url, 'PGHOST': s['host'], 'PGPORT': str(s['port']),
                'PGUSER': name, 'PGPASSWORD': pw, 'PGDATABASE': name}
@@ -422,7 +445,7 @@ class CustomerDBs:
         return env, url
 
     def _dump_pg(self, uid, idx):
-        name, pw = self.db_name(uid), self._password(idx, uid)
+        name, pw = self._name(uid), self._password(idx, uid)
         conn = self._pg_connect(idx, database=name, user=name, password=pw)
         try:
             with conn.cursor() as cur:
@@ -494,3 +517,121 @@ class CustomerDBs:
         except Exception as e:
             log.error(f"{eng} export for {uid} failed: {e}")
             return []
+
+    # ------------------------------------------------------------------ per-bot databases (fleet)
+    def servers(self):
+        """Servers a customer can choose for a bot: [{'key','no','engine','label','host','load','max','full'}]."""
+        with self._lock:
+            c = self._conn()
+            try:
+                load = self._load(c)
+            finally:
+                c.close()
+        out = []
+        for i, s in enumerate(self.slots):
+            mx = self.max_per_server[s['engine']]
+            out.append({'key': s['key'], 'no': i + 1, 'engine': s['engine'], 'label': LABELS[s['engine']],
+                        'emoji': EMOJI[s['engine']], 'host': s['host'], 'load': load[i], 'max': mx,
+                        'full': bool(mx and load[i] >= mx)})
+        return out
+
+    def server(self, key):
+        for srv in self.servers():
+            if srv['key'] == key:
+                return srv
+        return None
+
+    def prepare_bot(self, bot_id, key):
+        """Check the server and create the bot's database + login. Returns None or an error text. Blocking."""
+        idx = self._index_of(key)
+        if idx is None:
+            return "That database server no longer exists."
+        srv = self.servers()[idx]
+        if srv['full']:
+            return "That database server is full. Choose another one."
+        if not self._ping(idx):
+            return "That database server is offline right now. Choose another one."
+        try:
+            self._env_on(self._bot_key(bot_id), idx)
+        except Exception as e:
+            log.error(f"preparing database for bot {bot_id} failed: {e}", exc_info=True)
+            return "The database could not be created on that server. Choose another one."
+        return None
+
+    def _env_on(self, who, idx):
+        eng = self.slots[idx]['engine']
+        env, url = {'mongo': self._mongo_env, 'mysql': self._mysql_env, 'postgres': self._pg_env}[eng](who, idx)
+        env['DB_ENGINE'] = eng
+        env['DATABASE_URL'] = url
+        return env
+
+    def bot_env(self, bot_id, key):
+        """Environment variables with the database of one fleet bot (blocking). {} when unavailable."""
+        idx = self._index_of(key) if key else None
+        if idx is None:
+            return {}
+        try:
+            return self._env_on(self._bot_key(bot_id), idx)
+        except Exception as e:
+            log.error(f"database env for bot {bot_id} failed: {e}", exc_info=True)
+            return {}
+
+    def bot_db_name(self, bot_id):
+        return self._name(self._bot_key(bot_id))
+
+    def bot_export(self, bot_id, key):
+        """[(name_inside_zip, bytes)] with the bot's database export. Never raises."""
+        idx = self._index_of(key) if key else None
+        if idx is None:
+            return []
+        who, eng = self._bot_key(bot_id), self.slots[idx]['engine']
+        try:
+            if eng == 'mongo':
+                data, name = self._dump_mongo(who, idx), 'database_export.json'
+            elif eng == 'mysql':
+                data, name = self._dump_mysql(who, idx), 'mysql_backup.sql'
+            else:
+                data, name = self._dump_pg(who, idx), 'postgres_export.json'
+            return [(name, data)] if data else []
+        except Exception as e:
+            log.error(f"{eng} export for bot {bot_id} failed: {e}")
+            return []
+
+    def drop_bot(self, bot_id, key):
+        """Delete a fleet bot's database and login from its server. Never raises; returns True on success."""
+        idx = self._index_of(key) if key else None
+        if idx is None:
+            return True
+        who = self._bot_key(bot_id)
+        name, eng = self._name(who), self.slots[idx]['engine']
+        try:
+            if eng == 'mongo':
+                self._mongo_client(idx).drop_database(name)
+            elif eng == 'mysql':
+                conn = self._mysql_connect(idx)
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(f"DROP DATABASE IF EXISTS `{name}`")
+                        cur.execute("DROP USER IF EXISTS %s@'%%'", (name,))
+                finally:
+                    conn.close()
+            else:
+                from psycopg2 import sql
+                conn = self._pg_connect(idx)
+                try:
+                    with conn.cursor() as cur:
+                        try:
+                            cur.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
+                        except Exception:      # PostgreSQL older than 13
+                            cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(name)))
+                        try:
+                            cur.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(name)))
+                        except Exception:
+                            pass
+                finally:
+                    conn.close()
+            self._provisioned.discard((idx, name))
+            return True
+        except Exception as e:
+            log.error(f"dropping database of bot {bot_id} failed: {e}")
+            return False

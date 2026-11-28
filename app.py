@@ -22,11 +22,13 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, FSInputFil
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiohttp import web
 import aiohttp
+from aiogram.exceptions import TelegramBadRequest
 from pathlib import Path
 from dotenv import load_dotenv, dotenv_values
 from persistence import Persistence
 from customer_dbs import CustomerDBs, load_servers_from_env, LABELS, EMOJI
-from bot_fleet import BotFleet, FleetError
+from bot_fleet import BotFleet, FleetError, RUNTIME_LABELS
+from guides import CUSTOMER_PAGES, ADMIN_PAGES
 
 load_dotenv()
 
@@ -80,6 +82,11 @@ fleet = BotFleet(UPLOAD_BOTS_DIR / '0' / 'fleet', DATABASE_PATH, FLEET_SECRET, i
 pending_fleet_token = {}
 pending_fleet_upload = {}
 pending_fleet_env = {}
+pending_fleet_github = {}   # user_id -> bot_id: next text message is a GitHub repo link
+live_log_tasks = {}          # (user_id, bot_id) -> asyncio task updating a log message
+pending_fleet_replace = {}   # user_id -> (bot_id, relative file path): next document replaces that file
+FLEET_FILES_PER_PAGE = 15
+TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024   # Bot API cannot download bigger files
 BOT_START_TIME = datetime.now()
 
 bot_scripts = {}
@@ -213,6 +220,9 @@ _default_max = os.getenv('DB_MAX_PER_SERVER')
 customers = CustomerDBs(DATABASE_PATH, _pool_urls, secret=os.getenv('DB_SECRET', ''),
                         max_per_server={e: int(os.getenv(f'{e.upper()}_MAX_PER_SERVER', _default_max or '0') or 0)
                                         for e in ('mongo', 'mysql', 'postgres')})
+# Fleet bots get the database server their owner chose; those bots also count toward each server's load.
+fleet.extra_env = lambda bid, slot: customers.bot_env(bid, slot)
+customers.extra_load = fleet.db_slot_counts
 persist = Persistence(
     uri=os.getenv('MONGO_URI'),
     db_name=os.getenv('MONGO_DB_NAME', 'hostbot'),
@@ -329,8 +339,8 @@ def get_main_keyboard(user_id):
         *_updates_row(),
         [InlineKeyboardButton(text="➕ Add Bot", callback_data="fleet_add"),
          InlineKeyboardButton(text="🤖 My Bots", callback_data="fleet_list")],
-        [InlineKeyboardButton(text="📜 Commands", callback_data="show_commands"),
-         InlineKeyboardButton(text="ℹ️ Help", callback_data="show_help")],
+        [InlineKeyboardButton(text="📘 Guide", callback_data="gd:c:idx"),
+         InlineKeyboardButton(text="📜 Commands", callback_data="show_commands")],
         [InlineKeyboardButton(text="💾 My Backup", callback_data="my_backup"),
          InlineKeyboardButton(text="🗄️ My Database", callback_data="my_database")],
         [InlineKeyboardButton(text="🖥️ Terminal", callback_data="terminal_help"),
@@ -352,6 +362,7 @@ def get_admin_panel_keyboard():
          InlineKeyboardButton(text="⏱️ Bot Uptime", callback_data="admin_bot_uptime")],
         [InlineKeyboardButton(text="📝 Logs", callback_data="admin_view_logs"),
          InlineKeyboardButton(text="📖 Admin Commands", callback_data="admin_cmds_help")],
+        [InlineKeyboardButton(text="📘 Admin Guide", callback_data="gd:a:idx")],
         [InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
     ])
 
@@ -369,6 +380,7 @@ COMMANDS_TEXT = """<b>📜 ALL COMMANDS</b>
 /mydb — Database info
 /stats — Your stats
 /cancel — Cancel current action
+/guide — Full user guide
 /help — Help"""
 
 FOOTER = "\n\n💎 <i>Developed by Marvel</i> 🚀"
@@ -456,8 +468,8 @@ These need a value, so they are typed:
 <code>/fleetadmin activate USER_ID</code>
 <code>/addadmin USER_ID</code>
 <code>/removeadmin USER_ID</code>
-<code>/addpremium USER_ID</code>
-<code>/ban USER_ID</code>
+<code>/addpremium USER_ID DAYS</code>
+<code>/ban USER_ID [REASON]</code>
 <code>/unban USER_ID</code>
 <code>/broadcast MESSAGE</code>
 
@@ -824,6 +836,7 @@ async def callback_help_info(callback: types.CallbackQuery):
 """
     
     back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📘 Full guide", callback_data="gd:c:idx")],
         [InlineKeyboardButton(text="🎯 Features", callback_data="all_features")],
         [InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
     ])
@@ -1083,7 +1096,7 @@ async def cmd_fleetadmin(message: types.Message):
         try:
             uid=int(args[2])
             fleet.set_account(uid, suspended=(args[1]=='suspend'))
-            await message.answer(f"Customer {uid}: {args[1]}\n\n💎 Developed by Marvel 🚀")
+            await message.answer(f"Customer {uid}: {args[1]}" + FOOTER)
         except (ValueError, FleetError) as e:
             await message.answer(f"Invalid customer ID: {html.escape(str(e))}")
         return
@@ -1091,14 +1104,14 @@ async def cmd_fleetadmin(message: types.Message):
         try:
             uid, limit, days=int(args[2]),int(args[3]),int(args[4])
             expires=fleet.set_plan(uid,'custom',limit,days)
-            await message.answer(f"Customer {uid}: custom plan, {limit} bots, expires {datetime.fromtimestamp(expires).strftime('%Y-%m-%d')}\n\n💎 Developed by Marvel 🚀")
+            await message.answer(f"Customer {uid}: custom plan, {limit} bots, expires {datetime.fromtimestamp(expires).strftime('%Y-%m-%d')}" + FOOTER)
         except (ValueError,FleetError) as e: await message.answer(f"Invalid plan: {html.escape(str(e))}")
         return
     if len(args)==4 and args[1]=='limit':
         try:
             uid, limit=int(args[2]), int(args[3])
             fleet.set_account(uid, bot_limit=limit)
-            await message.answer(f"Customer {uid} bot limit set to {limit}\n\n💎 Developed by Marvel 🚀")
+            await message.answer(f"Customer {uid} bot limit set to {limit}" + FOOTER)
         except (ValueError, FleetError) as e:
             await message.answer(f"Invalid limit: {html.escape(str(e))}")
         return
@@ -1110,7 +1123,7 @@ async def cmd_fleetadmin(message: types.Message):
         if action=='stop': fleet.stop(int(b['owner_id']),bid,admin=True)
         elif action=='disable': fleet.set_disabled(bid,True)
         else: fleet.set_disabled(bid,False)
-        await message.answer(f"Done: {action} {bid}\n\n💎 Developed by Marvel 🚀")
+        await message.answer(f"Done: {action} {bid}" + FOOTER, parse_mode="HTML")
     except FleetError as e: await message.answer(str(e))
 
 @dp.message(Command("mybots"))
@@ -1127,82 +1140,673 @@ async def cmd_addbot(message: types.Message):
         await message.answer(f"Bot limit reached ({fleet.owner_limit(uid)}).")
         return
     pending_fleet_token[uid] = True
-    await message.answer("➕ <b>ADD A BOT</b>\n━━━━━━━━━━━━━━━━━━\n\n1️⃣ Open @BotFather and copy your bot token\n2️⃣ Paste it here\n\nI will verify it before accepting files.\nSend /cancel to stop." + FOOTER, parse_mode="HTML")
+    await message.answer(_add_bot_text(), reply_markup=_add_bot_kb(), parse_mode="HTML")
+
+
+# ------------------------------------------------------------------ UI helpers: one message, one look
+HEAD_LINE = "━━━━━━━━━━━━━━━━━━"
+
+def _hdr(emoji, title):
+    return f"{emoji} <b>{title}</b>\n{HEAD_LINE}\n\n"
+
+async def _show(msg, text, reply_markup=None, parse_mode="HTML", **kw):
+    """Edit the bot's own message in place; send a new one only when editing is not possible."""
+    if getattr(getattr(msg, 'from_user', None), 'is_bot', False):
+        try:
+            await msg.edit_text(text, reply_markup=reply_markup, parse_mode=parse_mode, **kw)
+            return msg
+        except TelegramBadRequest as e:
+            if "not modified" in str(e).lower(): return msg
+        except Exception:
+            pass
+    return await msg.answer(text, reply_markup=reply_markup, parse_mode=parse_mode, **kw)
+
+def _kb(rows, bid=None, help=True):
+    """Keyboard with a Help button on every screen (joined to the last row when it has room)."""
+    rows = [list(r) for r in rows]
+    if help:
+        btn = InlineKeyboardButton(text="❓ Help", callback_data=f"fhelp:{bid or 0}")
+        if rows and len(rows[-1]) < 2 and not any(b.callback_data and b.callback_data.startswith("fhelp") for b in rows[-1]): rows[-1].append(btn)
+        else: rows.append([btn])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def _back(bid):
+    return InlineKeyboardButton(text="🔙 Back", callback_data=f"fleet_manage:{bid}")
+
+# friendly errors: (text to look for, what happened, what to do next)
+_FRIENDLY = [
+    ("token format is invalid", "That doesn't look like a bot token.", "Copy the whole token from @BotFather (like 123456:ABC…) and paste it here."),
+    ("telegram rejected", "Telegram didn't accept that token.", "Check it in @BotFather, or /revoke it there and paste the new one."),
+    ("already registered", "This bot is already on your account.", "Open /mybots and tap it to manage it."),
+    ("bot limit reached", "You've reached your bot limit.", "Delete a bot you don't use, or ask support for a bigger plan."),
+    ("suspended", "Your hosting account is suspended.", "Contact support to get it reactivated."),
+    ("plan has expired", "Your hosting plan has expired.", "Contact support to renew it."),
+    ("disabled by", "This bot was disabled by an administrator.", "Contact support to find out why."),
+    ("bot disabled", "This bot was disabled by an administrator.", "Contact support to find out why."),
+    ("upload a bot.py", "There's no bot file yet.", "Tap 📤 Upload and send your main file or a ZIP."),
+    ("this is a python bot", "No Python file found.", "Upload a .py file (like bot.py) or a ZIP that has one."),
+    ("this is a node.js bot", "No Node.js file found.", "Upload a .js file (like index.js) or a ZIP that has one."),
+    ("not found or access denied", "That bot isn't available.", "Open /mybots and pick it again."),
+    ("exceeds the upload size", "That file is too big.", "Send a file under 25 MB, or put it in a ZIP."),
+    ("unsupported file type", "That file type isn't supported.", "Send a .py / .js file or a ZIP of your bot."),
+    ("no supported files", "The ZIP had nothing I can use.", "Check what's inside the ZIP and send it again."),
+    ("damaged", "The ZIP looks damaged.", "Create it again and send it once more."),
+    ("bigger than 50 mb", "That's over 50 MB.", "Remove large files and try again."),
+    ("could not download", "I couldn't download that repository.", "Make sure it's public and the branch exists, then paste the link again."),
+    ("github repo link", "That doesn't look like a GitHub link.", "Send something like https://github.com/user/repo"),
+    ("hour must", "That hour isn't valid.", "Pick one of the times on the buttons."),
+]
+
+def _friendly_parts(e):
+    msg = str(e).strip()
+    low = msg.lower()
+    for key, title, hint in _FRIENDLY:
+        if key in low: return title, hint
+    return (msg[:150] or "Something went wrong."), "Tap 🔙 Back and try again, or open /mybots to start over."
+
+def _friendly(e):
+    """Short text for a popup alert (Telegram allows 200 characters)."""
+    t, h = _friendly_parts(e)
+    return f"{t} {h}"[:200]
+
+def _friendly_html(e):
+    t, h = _friendly_parts(e)
+    return f"⚠️ <b>{html.escape(t, quote=False)}</b>\n➡️ {html.escape(h, quote=False)}"
+
+def _oops(what, next_step):
+    return f"⚠️ <b>{html.escape(what, quote=False)}</b>\n➡️ {html.escape(next_step, quote=False)}"
+
+def _bar(used, total, n=8):
+    total = max(float(total), 1.0)
+    filled = int(round(min(max(used, 0.0) / total, 1.0) * n))
+    if used > 0 and filled == 0: filled = 1
+    return "▰" * filled + "▱" * (n - filled)
+
+def _status_badge(b):
+    if b.get('disabled'): return "⛔", "Disabled"
+    if fleet.is_running(b['id']): return "🟢", "Running"
+    if b.get('status') == 'crashloop': return "🟡", "Crashing"
+    return "🔴", "Stopped"
+
+def _plan_line(plan):
+    exp = datetime.fromtimestamp(plan['expires_at']).strftime('%d %b %Y') if plan['expires_at'] else "no expiry"
+    return f"📦 Plan: <b>{html.escape(str(plan['plan']).title())}</b> · {exp}"
+
+def _help_text():
+    support = f"\n\n💬 Need a person? Message @{YOUR_USERNAME.lstrip('@')}" if YOUR_USERNAME else ""
+    return (_hdr("❓", "HELP") +
+            "<b>Get started (3 steps)</b>\n"
+            "1️⃣ ➕ Add bot: paste its token from @BotFather\n"
+            "2️⃣ Choose Python or Node.js\n"
+            "3️⃣ 📤 Upload your main file or a ZIP, or 🐙 link a GitHub repo\n\n"
+            "<b>Your bot</b>\n"
+            "▶️ Start · 🔁 Restart · ⏹ Stop\n"
+            "📋 Logs update live for about 2 minutes\n"
+            "📊 Usage shows RAM, CPU, disk and uptime\n"
+            "⏰ Auto-restart restarts it daily at the hour you pick\n"
+            "💾 Backup and ⬇️ Download save your files\n\n"
+            "<b>Tips</b>\n"
+            "• A bot that keeps crashing is paused: open 📋 Logs to see why\n"
+            "• Put secrets in 🔑 Environment, not in your code\n"
+            "• /cancel stops whatever I'm waiting for" + support)
+
+@dp.callback_query(F.data.startswith("fhelp:"))
+async def fleet_help_callback(callback: types.CallbackQuery):
+    bid = callback.data.split(":", 1)[1]
+    back = _back(bid) if bid != "0" else InlineKeyboardButton(text="🔙 My bots", callback_data="fleet_list")
+    await _show(callback.message, _help_text() + FOOTER,
+                _kb([[InlineKeyboardButton(text="📘 Full guide", callback_data="gd:c:idx")], [back]], help=False))
+    await callback.answer()
+
+@dp.callback_query(F.data == "fcancel")
+async def fleet_cancel_callback(callback: types.CallbackQuery):
+    uid = callback.from_user.id
+    for d in (pending_fleet_token, pending_fleet_upload, pending_fleet_replace, pending_fleet_github, pending_names):
+        d.pop(uid, None)
+    await callback.answer("Cancelled")
+    await _send_fleet_list(callback.message, uid)
+
+def _add_bot_text():
+    return (_hdr("➕", "ADD A BOT") + _step(1, "Token") +
+            "\n1️⃣ Open @BotFather → /mybots → your bot → API Token (or /newbot for a new one)\n"
+            "2️⃣ Copy the token and paste it here\n\n"
+            "I check it with Telegram first, and I delete your message so the token isn't left in the chat." + FOOTER)
+
+def _add_bot_kb():
+    return _kb([[InlineKeyboardButton(text="❌ Cancel", callback_data="fcancel")]])
+
+async def _bot_card(uid, bid):
+    """The dashboard card of one bot: text and its grouped buttons."""
+    b = fleet.get_bot(uid, bid)
+    files = fleet.files(uid, bid)
+    main = fleet.main_file(uid, bid)
+    u = fleet.resource_usage(uid, bid)
+    plan = fleet.plan_summary(uid)
+    used = await asyncio.to_thread(fleet.storage_used, uid, bid)
+    up = fleet.uptime_percent(bid)
+    icon, label = _status_badge(b)
+    slot = b.get('db_slot')
+    srv = customers.server(slot) if slot else None
+    db_line = (f"{srv['emoji']} {srv['label']} · Server {srv['no']}" if srv else
+               "not chosen yet" if slot is None else "none" if slot == '' else "server removed")
+    uptxt = f" · 📈 {up:.1f}% uptime" if up is not None else ""
+    gh = html.escape(b['github_url'].replace('https://github.com/', '')) if b.get('github_url') else "not linked"
+    text = (_hdr("🤖", f"{html.escape(b['name'])} · @{html.escape(b['username'])}") +
+            f"{icon} <b>{label}</b>{uptxt}\n\n"
+            f"🧠 RAM   <code>{_bar(u['memory_mb'], plan['ram_mb'])}</code> {u['memory_mb']:.0f} / {plan['ram_mb']} MB\n"
+            f"⚙️ CPU   <code>{_bar(u['cpu_percent'], 100)}</code> {u['cpu_percent']:.0f}%\n"
+            f"💽 Disk  <code>{_bar(used/1048576, plan['storage_mb'])}</code> {used/1048576:.0f} / {plan['storage_mb']} MB\n\n"
+            f"🔤 {RUNTIME_LABELS.get(b.get('runtime'), 'auto')} · 🗄️ {db_line}\n"
+            f"🚀 Main file: <code>{html.escape(main) if main else 'none yet'}</code>\n"
+            f"📂 {len(files)} file(s)" + ("" if files else " · tap 📤 Upload") + "\n"
+            f"⏰ Auto-restart: {_sched_text(b)}\n"
+            f"🐙 GitHub: {gh}\n\n"
+            f"{_plan_line(plan)}" + FOOTER)
+    rows = [[InlineKeyboardButton(text="▶️ Start", callback_data=f"fleet_start:{bid}"),
+             InlineKeyboardButton(text="🔁 Restart", callback_data=f"fleet_restart:{bid}"),
+             InlineKeyboardButton(text="⏹ Stop", callback_data=f"fleet_stop:{bid}")],
+            [InlineKeyboardButton(text="📂 Files", callback_data=f"fleet_files:{bid}"),
+             InlineKeyboardButton(text="📋 Logs", callback_data=f"fleet_logs:{bid}"),
+             InlineKeyboardButton(text="📊 Usage", callback_data=f"fleet_usage:{bid}")],
+            [InlineKeyboardButton(text="📤 Upload", callback_data=f"fleet_upload:{bid}"),
+             InlineKeyboardButton(text="🐙 GitHub", callback_data=f"fleet_gh:{bid}")],
+            [InlineKeyboardButton(text="⚙️ Settings", callback_data=f"fleet_settings:{bid}"),
+             InlineKeyboardButton(text="🔄 Refresh", callback_data=f"fleet_manage:{bid}")],
+            [InlineKeyboardButton(text="🔙 My bots", callback_data="fleet_list")]]
+    return text, _kb(rows, bid)
+
+async def _refresh_card(callback, bid):
+    try: text, kb = await _bot_card(callback.from_user.id, bid)
+    except FleetError: return
+    await _show(callback.message, text, kb)
+
+
+# ------------------------------------------------------------------ in-bot guides (customer + admin)
+def _guide_pages(kind):
+    return ADMIN_PAGES if kind == "a" else CUSTOMER_PAGES
+
+def _guide_index_view(kind):
+    pages = _guide_pages(kind)
+    rows, row = [], []
+    for i, (emoji, title, _t) in enumerate(pages):
+        row.append(InlineKeyboardButton(text=f"{emoji} {title}"[:28], callback_data=f"gd:{kind}:{i}"))
+        if len(row) == 2: rows.append(row); row = []
+    if row: rows.append(row)
+    if kind == "a":
+        rows.append([InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel")])
+        text = _hdr("📘", "ADMIN GUIDE") + "How to run the host. Pick a topic 👇\n\nTip: read <b>Admin overview</b> first."
+    else:
+        rows.append([InlineKeyboardButton(text="🤖 My Bots", callback_data="fleet_list"), InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")])
+        text = _hdr("📘", "USER GUIDE") + "Everything you need to host your bot. Pick a topic 👇\n\nNew here? Start with <b>Quick start</b>."
+    return text + FOOTER, InlineKeyboardMarkup(inline_keyboard=rows)
+
+def _guide_page_view(kind, i):
+    pages = _guide_pages(kind)
+    i = max(0, min(i, len(pages) - 1))
+    emoji, title, body = pages[i]
+    nav = []
+    if i > 0: nav.append(InlineKeyboardButton(text="⬅️ Prev", callback_data=f"gd:{kind}:{i-1}"))
+    nav.append(InlineKeyboardButton(text="📖 Contents", callback_data=f"gd:{kind}:idx"))
+    if i < len(pages) - 1: nav.append(InlineKeyboardButton(text="Next ➡️", callback_data=f"gd:{kind}:{i+1}"))
+    rows = [nav]
+    if kind == "a": rows.append([InlineKeyboardButton(text="🔙 Admin Panel", callback_data="admin_panel")])
+    else: rows.append([InlineKeyboardButton(text="🤖 My Bots", callback_data="fleet_list"), InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")])
+    text = _hdr(emoji, f"{title.upper()}  ·  {i+1}/{len(pages)}") + body + FOOTER
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+@dp.callback_query(F.data.startswith("gd:"))
+async def guide_callback(callback: types.CallbackQuery):
+    try: _, kind, which = callback.data.split(":", 2)
+    except ValueError: await callback.answer(); return
+    if kind not in ("c", "a"): await callback.answer(); return
+    if kind == "a" and callback.from_user.id not in admin_ids:
+        await callback.answer("❌ Admin access required!", show_alert=True); return
+    if which == "idx": text, kb = _guide_index_view(kind)
+    elif which.isdigit(): text, kb = _guide_page_view(kind, int(which))
+    else: await callback.answer(); return
+    await _show(callback.message, text, kb)
+    await callback.answer()
+
+@dp.message(Command("guide"))
+async def cmd_guide(message: types.Message):
+    text, kb = _guide_index_view("c")
+    await message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+@dp.message(Command("adminguide"))
+async def cmd_adminguide(message: types.Message):
+    if message.from_user.id not in admin_ids:
+        return
+    text, kb = _guide_index_view("a")
+    await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
 async def _send_fleet_list(message, uid):
     bots = fleet.list_bots(uid)
-    rows = [[InlineKeyboardButton(text=f"🤖 {b['name']} (@{b['username']}) — {b['status']}", callback_data=f"fleet_manage:{b['id']}")] for b in bots]
+    plan = fleet.plan_summary(uid)
+    rows = []
+    lines = []
+    for b in bots:
+        icon, label = _status_badge(b)
+        rows.append([InlineKeyboardButton(text=f"{icon} {b['name']} · @{b['username']}"[:60], callback_data=f"fleet_manage:{b['id']}")])
+        lines.append(f"{icon} <b>{html.escape(b['name'])}</b> · @{html.escape(b['username'])} · {label}")
     rows.append([InlineKeyboardButton(text="➕ Add bot", callback_data="fleet_add")])
-    text = "🤖 <b>MY BOTS</b>\n━━━━━━━━━━━━━━━━━━\n\n" + ("\n".join(f"• {html.escape(b['name'])} (@{html.escape(b['username'])}) — {b['status']}" for b in bots) if bots else "No bots yet. Tap ➕ Add bot and send your bot token first.")
+    text = (_hdr("🤖", "MY BOTS") + f"🤖 {plan['bots_used']} / {plan['bot_limit']} bots · {_plan_line(plan)}\n\n" +
+            ("\n".join(lines) + "\n\nTap a bot to manage it." if bots else "No bots yet. Tap ➕ Add bot and paste your bot token."))
     legacy = len(user_files.get(uid, []))
     if legacy:
-        text += f"\n\n🗂 You also have <b>{legacy}</b> old-style file(s). Tap below to run/manage them. To move one to the new system: ➕ Add bot, then upload that file into the bot."
+        text += f"\n\n🗂 You also have <b>{legacy}</b> old-style file(s). To move one to the new system: ➕ Add bot, then upload that file into the bot."
         rows.append([InlineKeyboardButton(text=f"🗂 Old files ({legacy})", callback_data="check_files")])
-    await message.answer(text + FOOTER, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
+    await _show(message, text + FOOTER, _kb(rows))
 
 @dp.callback_query(F.data == "fleet_add")
 async def fleet_add_callback(callback: types.CallbackQuery):
     pending_fleet_token[callback.from_user.id] = True
-    await callback.message.answer("➕ <b>ADD A BOT</b>\n━━━━━━━━━━━━━━━━━━\n\n1️⃣ Open @BotFather and copy your bot token\n2️⃣ Paste it here\n\nI will verify it before accepting files.\nSend /cancel to stop." + FOOTER, parse_mode="HTML")
+    await _show(callback.message, _add_bot_text(), _add_bot_kb())
+    await callback.answer()
+
+# ------------------------------------------------------------------ bot setup: language -> database server -> files
+SETUP_STEPS = 3
+
+def _step(n, label=""):
+    return f"<code>{'●' * n}{'○' * (SETUP_STEPS - n)}</code>  <i>Step {n} of {SETUP_STEPS}" + (f" · {label}" if label else "") + "</i>\n"
+
+async def _ask_runtime(message, bid, step=False, prefix=""):
+    rows = [[InlineKeyboardButton(text="🐍 Python", callback_data=f"frt:{bid}:python"),
+             InlineKeyboardButton(text="🟢 Node.js", callback_data=f"frt:{bid}:node")]]
+    rows.append([_back(bid)] if not step else [InlineKeyboardButton(text="❌ Cancel", callback_data="fcancel")])
+    head = (_hdr("⚙️", "BOT SETUP") + _step(2, "Language")) if step else _hdr("🔤", "LANGUAGE")
+    await _show(message, prefix + head +
+                "\nWhich language is your bot written in?\n\n"
+                "🐍 <b>Python</b>: <code>.py</code> files, <code>requirements.txt</code>\n"
+                "🟢 <b>Node.js</b>: <code>.js</code> files, <code>package.json</code>" + FOOTER,
+                _kb(rows, bid))
+
+async def _ask_db_server(message, uid, bid, error=None):
+    servers = customers.servers() if customers.enabled else []
+    if not servers:                       # no database pool configured: skip straight to the files
+        try: fleet.set_db_slot(uid, bid, '')
+        except FleetError: pass
+        await _ask_files(message, uid, bid, step=True); return
+    rows = []
+    for srv in servers:
+        load = f"{srv['load']}/{srv['max']}" if srv['max'] else f"{srv['load']}"
+        mark = "⛔ " if srv['full'] else ""
+        rows.append([InlineKeyboardButton(text=f"{mark}{srv['emoji']} Server {srv['no']} · {srv['label']} · {load} bots",
+                                          callback_data=f"fdb:{bid}:{srv['key']}")])
+    rows.append([InlineKeyboardButton(text="🚫 No database", callback_data=f"fdb:{bid}:none")])
+    err = f"{_oops('The database could not be created.', 'Pick another server below.')}\n<i>{html.escape(str(error))[:200]}</i>\n\n" if error else ""
+    await _show(message, err + _hdr("⚙️", "BOT SETUP") + _step(2, "Database") +
+                "\nChoose a <b>database server</b> for this bot.\n\n"
+                "Your bot gets its own private database there (wallets, users, orders, …). "
+                "It is given to the bot automatically as <code>DATABASE_URL</code> and <code>DB_ENGINE</code> "
+                "(plus <code>MONGO_URI</code>, <code>MYSQL_*</code> or <code>PG*</code>).\n\n"
+                "🍃 MongoDB · 🐬 MySQL · 🐘 PostgreSQL\n⛔ = full\n\n"
+                "⚠️ This choice is final for this bot." + FOOTER, _kb(rows, bid))
+
+async def _ask_files(message, uid, bid, step=False, prefix=""):
+    pending_fleet_replace.pop(uid, None); pending_fleet_github.pop(uid, None)
+    pending_fleet_upload[uid] = bid
+    try: lang = RUNTIME_LABELS.get(fleet.get_bot(uid, bid).get('runtime'), '')
+    except FleetError: lang = ''
+    example = "<code>index.js</code> + <code>package.json</code>" if lang == 'Node.js' else "<code>bot.py</code> + <code>requirements.txt</code>"
+    head = (_hdr("⚙️", "BOT SETUP") + _step(3, "Upload")) if step else _hdr("📤", "UPLOAD")
+    rows = [[InlineKeyboardButton(text="🐙 Use GitHub instead", callback_data=f"fleet_gh:{bid}")],
+            [InlineKeyboardButton(text="❌ Cancel", callback_data="fcancel")]]
+    await _show(message, prefix + head +
+                f"\nSend your bot's main file (e.g. {example}) or a <b>.zip</b> of the whole bot, with all its folders.\n\n"
+                "A ZIP is unpacked automatically, the main file is detected and the bot is started. "
+                "Files with the same name are replaced; old copies are kept as versions." + FOOTER, _kb(rows, bid))
+
+@dp.callback_query(F.data.startswith("frt:"))
+async def fleet_runtime_callback(callback: types.CallbackQuery):
+    uid = callback.from_user.id
+    _, bid, runtime = callback.data.split(":", 2)
+    try:
+        before = fleet.get_bot(uid, bid)
+        result = await asyncio.to_thread(fleet.set_runtime, uid, bid, runtime)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    await callback.answer(f"{RUNTIME_LABELS[runtime]} selected")
+    if before.get('db_slot') is None:            # first-time setup: continue with the database server
+        await _ask_db_server(callback.message, uid, bid)
+    else:
+        note = {"restarted": " The bot was restarted.", "stopped": f" The bot was stopped: it has no {RUNTIME_LABELS[runtime]} main file."}.get(result, "")
+        await _show(callback.message, f"✅ Language set to <b>{RUNTIME_LABELS[runtime]}</b>.{note}" + FOOTER,
+                    _kb([[_back(bid)]], bid))
+
+@dp.callback_query(F.data.startswith("fdb:"))
+async def fleet_db_server_callback(callback: types.CallbackQuery):
+    uid = callback.from_user.id
+    _, bid, key = callback.data.split(":", 2)
+    try:
+        b = fleet.get_bot(uid, bid)
+        if b.get('db_slot') is not None:
+            await callback.answer("The database server of this bot is already chosen.", show_alert=True); return
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    if key == 'none':
+        try: fleet.set_db_slot(uid, bid, '')
+        except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+        await callback.answer("No database")
+        await _ask_files(callback.message, uid, bid, step=True); return
+    srv = customers.server(key)
+    if not srv: await callback.answer("That server no longer exists. Choose another one.", show_alert=True); return
+    if srv['full']: await callback.answer("That server is full. Choose another one.", show_alert=True); return
+    await callback.answer("Preparing your database…")
+    await _show(callback.message, f"⏳ Creating your database on Server {srv['no']} ({srv['label']})…")
+    error = await asyncio.to_thread(customers.prepare_bot, bid, key)
+    if error:
+        await _ask_db_server(callback.message, uid, bid, error=error); return
+    try: fleet.set_db_slot(uid, bid, key)
+    except FleetError as e:
+        await _show(callback.message, _friendly_html(e), _kb([[_back(bid)]], bid)); return
+    await _persist_now(0)
+    await _ask_files(callback.message, uid, bid, step=True,
+                     prefix=f"✅ Database ready: {srv['emoji']} <b>{srv['label']}</b> on Server {srv['no']}\n"
+                            f"Name: <code>{html.escape(customers.bot_db_name(bid))}</code>\n\n")
+
+@dp.callback_query(F.data.startswith("fln:"))
+async def fleet_language_menu_callback(callback: types.CallbackQuery):
+    bid = callback.data.split(":", 1)[1]
+    try: fleet.get_bot(callback.from_user.id, bid)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    await _ask_runtime(callback.message, bid); await callback.answer()
+
+@dp.callback_query(F.data.startswith("fdbm:"))
+async def fleet_db_menu_callback(callback: types.CallbackQuery):
+    uid = callback.from_user.id; bid = callback.data.split(":", 1)[1]
+    try: b = fleet.get_bot(uid, bid)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    slot = b.get('db_slot')
+    if slot is None:
+        await _ask_db_server(callback.message, uid, bid); await callback.answer(); return
+    srv = customers.server(slot) if slot else None
+    if not srv:
+        text = "🗄️ <b>DATABASE</b>\n━━━━━━━━━━━━━━━━━━\n\nThis bot has no database." if not slot else \
+               "🗄️ <b>DATABASE</b>\n━━━━━━━━━━━━━━━━━━\n\n⚠️ The database server of this bot was removed by the host. Contact support."
+    else:
+        eng = srv['engine']
+        extra = {"mongo": "MONGO_URI, MONGO_DB_NAME", "mysql": "MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD, MYSQL_DATABASE",
+                 "postgres": "POSTGRES_URL, PGHOST, PGPORT, PGUSER, PGPASSWORD, PGDATABASE"}[eng]
+        example = {"python": "import os\nurl = os.environ['DATABASE_URL']", "node": "const url = process.env.DATABASE_URL;"}.get(b.get('runtime'), "DATABASE_URL")
+        text = (f"🗄️ <b>DATABASE</b>\n━━━━━━━━━━━━━━━━━━\n\n{srv['emoji']} <b>{srv['label']}</b> · Server {srv['no']}\n"
+                f"Name: <code>{html.escape(customers.bot_db_name(bid))}</code>\n\n"
+                f"Your bot receives these variables when it starts:\n<code>DATABASE_URL, DB_ENGINE, {extra}</code>\n\n<pre>{html.escape(example)}</pre>\n"
+                "⬇️ Download all also includes a database export.")
+    await _show(callback.message, text + FOOTER, reply_markup=_fleet_kb(bid), parse_mode="HTML")
     await callback.answer()
 
 @dp.callback_query(F.data.startswith("fleet_manage:"))
 async def fleet_manage_callback(callback: types.CallbackQuery):
     uid = callback.from_user.id; bid = callback.data.split(":",1)[1]
-    try: b = fleet.get_bot(uid, bid)
-    except FleetError as e: await callback.answer(str(e), show_alert=True); return
-    files = fleet.files(uid, bid)
-    rows = [[InlineKeyboardButton(text="📤 Upload/replace file", callback_data=f"fleet_upload:{bid}"), InlineKeyboardButton(text="📂 Files", callback_data=f"fleet_files:{bid}")],
-            [InlineKeyboardButton(text="▶️ Start", callback_data=f"fleet_start:{bid}"), InlineKeyboardButton(text="⏹ Stop", callback_data=f"fleet_stop:{bid}")],
-            [InlineKeyboardButton(text="📋 Logs", callback_data=f"fleet_logs:{bid}"), InlineKeyboardButton(text="💾 Backup", callback_data=f"fleet_backup:{bid}")],
-            [InlineKeyboardButton(text="⚙️ Environment", callback_data=f"fleet_env:{bid}"), InlineKeyboardButton(text="📊 Usage", callback_data=f"fleet_usage:{bid}")],
-            [InlineKeyboardButton(text="🔙 My bots", callback_data="fleet_list")]]
-    await callback.message.answer(f"🤖 <b>{html.escape(b['name'])}</b> (@{html.escape(b['username'])})\n━━━━━━━━━━━━━━━━━━\n\n📶 Status: <b>{b['status']}</b>\n📂 Files: {', '.join(html.escape(x) for x in files) or 'none yet — tap 📤 Upload'}" + FOOTER, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
+    t = live_log_tasks.pop((uid, bid), None)       # leaving the logs screen stops its live updates
+    if t: t.cancel()
+    try:
+        b = fleet.get_bot(uid, bid)
+        if b.get('runtime') is None:      # setup was not finished: continue where it stopped
+            await callback.answer()
+            await _ask_runtime(callback.message, bid, step=True); return
+        text, kb = await _bot_card(uid, bid)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    await _show(callback.message, text, kb)
     await callback.answer()
+
+@dp.callback_query(F.data.startswith("fleet_settings:"))
+async def fleet_settings_callback(callback: types.CallbackQuery):
+    uid = callback.from_user.id; bid = callback.data.split(":",1)[1]
+    try: b = fleet.get_bot(uid, bid)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    rows = [[InlineKeyboardButton(text="🔤 Language", callback_data=f"fln:{bid}"), InlineKeyboardButton(text="🗄️ Database", callback_data=f"fdbm:{bid}")],
+            [InlineKeyboardButton(text="⏰ Auto-restart", callback_data=f"fleet_sched:{bid}"), InlineKeyboardButton(text="🔑 Environment", callback_data=f"fleet_env:{bid}")],
+            [InlineKeyboardButton(text="💾 Backup", callback_data=f"fleet_backup:{bid}"), InlineKeyboardButton(text="⬇️ Download ZIP", callback_data=f"fdz:{bid}")],
+            [InlineKeyboardButton(text="🗑 Delete bot", callback_data=f"fbd:{bid}")],
+            [_back(bid)]]
+    await _show(callback.message, _hdr("⚙️", f"SETTINGS · @{html.escape(b['username'])}") +
+                f"🔤 Language: {RUNTIME_LABELS.get(b.get('runtime'), 'auto')}\n"
+                f"⏰ Auto-restart: {_sched_text(b)}\n\n"
+                "Delete is at the bottom and always asks you to confirm first." + FOOTER, _kb(rows, bid))
+    await callback.answer()
+
+async def _show_fleet_files(callback: types.CallbackQuery, bid: str, page: int = 0, answer: bool = True):
+    uid = callback.from_user.id
+    try:
+        b = fleet.get_bot(uid, bid)
+        names = fleet.files(uid, bid)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    pages = max(1, (len(names) + FLEET_FILES_PER_PAGE - 1) // FLEET_FILES_PER_PAGE)
+    page = max(0, min(page, pages - 1))
+    chunk = names[page*FLEET_FILES_PER_PAGE:(page+1)*FLEET_FILES_PER_PAGE]
+    rows = [[InlineKeyboardButton(text=f"📄 {n}"[:60], callback_data=f"ff:{bid}:{fleet.file_key(n)}")] for n in chunk]
+    nav = []
+    if page > 0: nav.append(InlineKeyboardButton(text="⬅️ Prev", callback_data=f"fl:{bid}:{page-1}"))
+    if page < pages - 1: nav.append(InlineKeyboardButton(text="Next ➡️", callback_data=f"fl:{bid}:{page+1}"))
+    if nav: rows.append(nav)
+    if names: rows.append([InlineKeyboardButton(text="⬇️ Download all (ZIP)", callback_data=f"fdz:{bid}")])
+    rows.append([InlineKeyboardButton(text="📤 Upload file / ZIP", callback_data=f"fleet_upload:{bid}")])
+    rows.append([_back(bid)])
+    text = (_hdr("📂", f"FILES · @{html.escape(b['username'])}")
+            + (f"Tap a file to <b>download</b>, <b>replace</b> or <b>delete</b> it.\nPage {page+1}/{pages} · {len(names)} file(s)" if names
+               else "No files yet. Tap 📤 Upload to send a file or a ZIP of your bot."))
+    await _show(callback.message, text + FOOTER, _kb(rows, bid))
+    if answer: await callback.answer()
 
 @dp.callback_query(F.data.startswith("fleet_files:"))
 async def fleet_files_callback(callback: types.CallbackQuery):
-    bid=callback.data.split(":",1)[1]; uid=callback.from_user.id
-    try:
-        names=fleet.files(uid,bid)
-        rows=[[InlineKeyboardButton(text=f"🗑 {name}",callback_data=f"fleet_delete:{bid}:{name}")] for name in names if name not in {"bot.log"}]
-        rows.append([InlineKeyboardButton(text="🔙 Manage bot",callback_data=f"fleet_manage:{bid}")])
-        await callback.message.answer("<b>Bot files</b>\nTap a file to delete it (a backup version is kept).\n"+("\n".join("• <code>"+html.escape(n)+"</code>" for n in names) or "No files yet."),reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),parse_mode="HTML")
-    except FleetError as e: await callback.answer(str(e),show_alert=True); return
+    await _show_fleet_files(callback, callback.data.split(":",1)[1])
+
+@dp.callback_query(F.data.startswith("fl:"))
+async def fleet_files_page_callback(callback: types.CallbackQuery):
+    _, bid, page = callback.data.split(":", 2)
+    await _show_fleet_files(callback, bid, int(page) if page.isdigit() else 0)
+
+def _fleet_file_from(callback):
+    """Parse "<prefix>:<bot id>:<file key>" and return (bot id, relative path)."""
+    _, bid, key = callback.data.split(":", 2)
+    return bid, fleet.file_by_key(callback.from_user.id, bid, key)
+
+@dp.callback_query(F.data.startswith("ff:"))
+async def fleet_file_menu_callback(callback: types.CallbackQuery):
+    try: bid, name = _fleet_file_from(callback)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    await _show_fleet_file_menu(callback, bid, name)
+
+async def _show_fleet_file_menu(callback: types.CallbackQuery, bid: str, name: str):
+    try: size = fleet.file_size(callback.from_user.id, bid, name)
+    except (FleetError, OSError) as e: await callback.answer(_friendly(e), show_alert=True); return
+    key = fleet.file_key(name)
+    rows = [[InlineKeyboardButton(text="⬇️ Download", callback_data=f"fdo:{bid}:{key}")],
+            [InlineKeyboardButton(text="🔄 Replace", callback_data=f"frp:{bid}:{key}"),
+             InlineKeyboardButton(text="🗑 Delete", callback_data=f"fdl:{bid}:{key}")],
+            [InlineKeyboardButton(text="🔙 Back", callback_data=f"fleet_files:{bid}")]]
+    await _show(callback.message, _hdr("📄", "FILE") + f"<code>{html.escape(name)}</code>\nSize: {size/1024:.1f} KB\n\nWhat do you want to do with this file?" + FOOTER,
+                _kb(rows, bid))
     await callback.answer()
+
+@dp.callback_query(F.data.startswith("fdo:"))
+async def fleet_file_download_callback(callback: types.CallbackQuery):
+    try:
+        bid, name = _fleet_file_from(callback)
+        path = fleet.file_path(callback.from_user.id, bid, name)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    await callback.answer("Sending…")
+    try:
+        await callback.message.answer_document(FSInputFile(path, filename=path.name),
+                                               caption=f"📄 {name}", parse_mode=None)
+    except Exception as e:
+        logger.warning(f"fleet file download failed: {e}")
+        await callback.message.answer(_oops("That file could not be sent.","Tap Download again in a moment."), parse_mode="HTML")
+
+def _fleet_export_with_db(uid, bid, db_slot):
+    """ZIP of the bot's files plus, if it has one, an export of its database under _database/. Blocking."""
+    try:
+        path = fleet.export_zip(uid, bid)
+    except FleetError:
+        if not db_slot: raise
+        import tempfile
+        fd, tmp = tempfile.mkstemp(suffix='.zip'); os.close(fd); path = Path(tmp)
+        zipfile.ZipFile(path, 'w').close()
+    if db_slot:
+        dumps = customers.bot_export(bid, db_slot)
+        if dumps:
+            with zipfile.ZipFile(path, 'a', zipfile.ZIP_DEFLATED) as z:
+                for name, data in dumps: z.writestr(f"_database/{name}", data)
+            if path.stat().st_size > 50 * 1024 * 1024:
+                path.unlink(missing_ok=True)
+                raise FleetError('The ZIP with the database is bigger than 50 MB, Telegram cannot send it.')
+    return path
+
+@dp.callback_query(F.data.startswith("fdz:"))
+async def fleet_download_all_callback(callback: types.CallbackQuery):
+    uid = callback.from_user.id; bid = callback.data.split(":", 1)[1]
+    try: b = fleet.get_bot(uid, bid)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    await callback.answer("Packing files…")
+    note = await callback.message.answer("📦 Packing all current files of this bot…")
+    path = None
+    try:
+        path = await asyncio.to_thread(_fleet_export_with_db, uid, bid, b.get('db_slot'))
+        count = len(fleet.files(uid, bid))
+        stamp = datetime.now().strftime('%Y%m%d-%H%M')
+        await callback.message.answer_document(
+            FSInputFile(path, filename=f"{b['username']}-files-{stamp}.zip"),
+            caption=f"⬇️ All {count} current file(s) of @{b['username']}" + ("\n🗄️ Database export: _database/" if b.get('db_slot') else "") +
+                    "\n(installed packages, caches and logs are not included)",
+            parse_mode=None)
+    except FleetError as e:
+        await _show(callback.message, _friendly_html(e), parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"fleet export failed: {e}", exc_info=True)
+        await callback.message.answer(_oops("The ZIP could not be created.","Try Download again in a moment."), parse_mode="HTML")
+    finally:
+        if path:
+            try: path.unlink(missing_ok=True)
+            except OSError: pass
+        try: await note.delete()
+        except Exception: pass
+
+@dp.callback_query(F.data.startswith("frp:"))
+async def fleet_file_replace_callback(callback: types.CallbackQuery):
+    try: bid, name = _fleet_file_from(callback)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    uid = callback.from_user.id
+    pending_fleet_upload.pop(uid, None)
+    pending_fleet_replace[uid] = (bid, name)
+    await _show(callback.message, f"🔄 Send the new file now. It will replace <code>{html.escape(name)}</code> "
+                                  f"(whatever the new file is called). The old copy is kept as a version.\nSend /cancel to stop.",
+                                  parse_mode="HTML")
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("fdl:"))
+async def fleet_file_delete_ask_callback(callback: types.CallbackQuery):
+    try: bid, name = _fleet_file_from(callback)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    key = fleet.file_key(name)
+    rows = [[InlineKeyboardButton(text="✅ Yes, delete", callback_data=f"fdy:{bid}:{key}"),
+             InlineKeyboardButton(text="❌ No", callback_data=f"ff:{bid}:{key}")]]
+    await _show(callback.message, f"Delete <code>{html.escape(name)}</code>?", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML")
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("fdy:"))
+async def fleet_file_delete_callback(callback: types.CallbackQuery):
+    try:
+        bid, name = _fleet_file_from(callback)
+        result = await asyncio.to_thread(fleet.delete_file, callback.from_user.id, bid, name)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    note = {"restarted": " The bot was restarted.", "stopped": " The bot was stopped because it has no main file left."}.get(result, "")
+    await callback.answer("File deleted", show_alert=False)
+    await _show(callback.message, f"🗑 Deleted <code>{html.escape(name)}</code>.{note}", parse_mode="HTML")
+    await _persist_now(0)
+    await _show_fleet_files(callback, bid, answer=False)
 
 @dp.callback_query(F.data.startswith("fleet_delete:"))
 async def fleet_delete_callback(callback: types.CallbackQuery):
-    parts=callback.data.split(":",2); bid,name=parts[1],parts[2]; uid=callback.from_user.id
+    """Buttons from older menus: open the file menu instead of deleting straight away."""
+    parts = callback.data.split(":", 2)
+    if len(parts) == 3:
+        await _show_fleet_file_menu(callback, parts[1], parts[2])
+    else:
+        await callback.answer("Open /mybots to manage files.", show_alert=True)
+
+@dp.callback_query(F.data.startswith("fbd:"))
+async def fleet_bot_delete_ask_callback(callback: types.CallbackQuery):
+    bid = callback.data.split(":", 1)[1]
+    try: b = fleet.get_bot(callback.from_user.id, bid)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    rows = [[InlineKeyboardButton(text="🗑 Yes, delete this bot", callback_data=f"fbdy:{bid}")],
+            [InlineKeyboardButton(text="❌ No, keep it", callback_data=f"fleet_settings:{bid}")]]
+    await _show(callback.message,
+        _hdr("⚠️", f"Delete @{html.escape(b['username'])}?") +
+        "• The bot is stopped right away and will not run again\n"
+        "• All its files, versions, backups, settings and its database are removed\n"
+        "• You get a final backup ZIP first\n\n"
+        "To use it again later, add it back with ➕ Add bot." + FOOTER,
+        _kb(rows, bid, help=False))
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("fbdy:"))
+async def fleet_bot_delete_callback(callback: types.CallbackQuery):
+    uid = callback.from_user.id; bid = callback.data.split(":", 1)[1]
+    try: b = fleet.get_bot(uid, bid)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    await callback.answer("Deleting…")
+    # Final backup for the customer, sent before anything is removed.
+    await asyncio.to_thread(fleet.stop, uid, bid)       # stop first so the database export is consistent
+    path = None
     try:
-        fleet.delete_file(uid,bid,name)
-        await callback.answer(f"Deleted {name}; a version backup was retained.",show_alert=True)
-        await callback.message.answer("File deleted. Use /mybots to manage the bot.")
-    except FleetError as e: await callback.answer(str(e),show_alert=True)
+        if fleet.files(uid, bid) or b.get('db_slot'):
+            path = await asyncio.to_thread(_fleet_export_with_db, uid, bid, b.get('db_slot'))
+            await callback.message.answer_document(FSInputFile(path, filename=f"{b['username']}-final-backup.zip"),
+                                                   caption=f"💾 Final backup of @{b['username']} (files + database)", parse_mode=None)
+    except Exception as e:
+        logger.warning(f"final fleet backup failed for {bid}: {e}")
+    finally:
+        if path:
+            try: path.unlink(missing_ok=True)
+            except OSError: pass
+    try: await asyncio.to_thread(fleet.delete_bot, uid, bid)
+    except FleetError as e:
+        await _show(callback.message, _friendly_html(e), parse_mode="HTML"); return
+    if b.get('db_slot'):
+        await asyncio.to_thread(customers.drop_bot, bid, b['db_slot'])
+    for d in (pending_fleet_upload, pending_fleet_replace):
+        v = d.get(uid)
+        if v == bid or (isinstance(v, tuple) and v[0] == bid): d.pop(uid, None)
+    await _persist_now(0)
+    await _show(callback.message, f"✅ @{html.escape(b['username'])} was stopped and deleted. It will not run again unless you add it back." + FOOTER,
+                                  parse_mode="HTML")
+    await _send_fleet_list(callback.message, uid)
 
 @dp.callback_query(F.data.startswith("fleet_backup:"))
 async def fleet_backup_callback(callback: types.CallbackQuery):
     bid=callback.data.split(":",1)[1]
     try:
         path=await asyncio.to_thread(fleet.create_backup,callback.from_user.id,bid)
-        await callback.message.answer_document(FSInputFile(path),caption="Bot backup\n\n💎 Developed by Marvel 🚀")
+        await callback.message.answer_document(FSInputFile(path),caption="Bot backup" + FOOTER, parse_mode="HTML")
         await callback.answer("Backup created")
-    except (FleetError, OSError) as e: await callback.answer(str(e),show_alert=True)
+    except (FleetError, OSError) as e: await callback.answer(_friendly(e), show_alert=True)
 
 @dp.callback_query(F.data.startswith("fleet_env:"))
 async def fleet_env_callback(callback: types.CallbackQuery):
     bid=callback.data.split(":",1)[1]
     try: names=fleet.environment_names(callback.from_user.id,bid)
-    except FleetError as e: await callback.answer(str(e),show_alert=True); return
-    await callback.message.answer("<b>Environment variables</b>\nNames: "+(", ".join("<code>"+html.escape(n)+"</code>" for n in names) or "none")+"\nSet: <code>/botenv "+bid+" KEY value</code>\nRemove: <code>/botenvdel "+bid+" KEY</code>\nValues are encrypted and never displayed.",parse_mode="HTML")
+    except FleetError as e: await callback.answer(_friendly(e),show_alert=True); return
+    await _show(callback.message, _hdr("🔑","ENVIRONMENT") + "Names: "+(", ".join("<code>"+html.escape(n)+"</code>" for n in names) or "none yet")+
+        "\n\nSet: <code>/botenv "+bid+" KEY value</code>\nRemove: <code>/botenvdel "+bid+" KEY</code>\n\nValues are encrypted and never shown again."+FOOTER,
+        _kb([[InlineKeyboardButton(text="🔙 Back",callback_data=f"fleet_settings:{bid}")]],bid))
     await callback.answer()
 
 @dp.callback_query(F.data.startswith("fleet_usage:"))
 async def fleet_usage_callback(callback: types.CallbackQuery):
-    bid=callback.data.split(":",1)[1]
-    try: u=fleet.resource_usage(callback.from_user.id,bid)
-    except FleetError as e: await callback.answer(str(e),show_alert=True); return
-    await callback.message.answer(f"<b>Resource usage</b>\nStatus: {u['status']}\nPID: {u['pid'] or '—'}\nCPU: {u['cpu_percent']:.1f}%\nRAM: {u['memory_mb']:.1f} MB\n\n💎 Developed by Marvel 🚀",parse_mode="HTML")
+    bid=callback.data.split(":",1)[1]; uid=callback.from_user.id
+    try:
+        u=fleet.resource_usage(uid,bid); plan=fleet.plan_summary(uid)
+        used=await asyncio.to_thread(fleet.storage_used,uid,bid)
+        up=fleet.uptime_percent(bid)
+    except FleetError as e: await callback.answer(_friendly(e),show_alert=True); return
+    await _show(callback.message, _hdr("📊","USAGE") +
+        f"📈 Uptime: <b>{f'{up:.2f}%' if up is not None else 'collecting…'}</b>\n\n"
+        f"🧠 RAM   <code>{_bar(u['memory_mb'],plan['ram_mb'])}</code> {u['memory_mb']:.1f} / {plan['ram_mb']} MB\n"
+        f"⚙️ CPU   <code>{_bar(u['cpu_percent'],100)}</code> {u['cpu_percent']:.1f}% (limit {plan['cpu']} core)\n"
+        f"💽 Disk  <code>{_bar(used/1048576,plan['storage_mb'])}</code> {used/1048576:.1f} / {plan['storage_mb']} MB\n\n"
+        f"{_plan_line(plan)}\n🤖 Bots: {plan['bots_used']} / {plan['bot_limit']}"+FOOTER,
+        _kb([[InlineKeyboardButton(text="🔄 Refresh",callback_data=f"fleet_usage:{bid}"),_back(bid)]],bid))
     await callback.answer()
 
 @dp.message(Command("botenv"))
@@ -1212,15 +1816,15 @@ async def cmd_botenv(message: types.Message):
         await message.answer("Usage: /botenv BOT_ID KEY value"); return
     try:
         fleet.set_environment(message.from_user.id,args[1],args[2].split(maxsplit=1)[0],args[2].split(maxsplit=1)[1] if len(args[2].split(maxsplit=1))>1 else "")
-        await message.answer("Environment variable saved (value encrypted). Running bot restarted if needed\n\n💎 Developed by Marvel 🚀")
-    except (FleetError,IndexError) as e: await message.answer(html.escape(str(e)))
+        await message.answer("Environment variable saved (value encrypted). Running bot restarted if needed" + FOOTER, parse_mode="HTML")
+    except (FleetError,IndexError) as e: await message.answer(_friendly_html(e), parse_mode="HTML")
 
 @dp.message(Command("botenvdel"))
 async def cmd_botenvdel(message: types.Message):
     args=(message.text or "").split()
     if len(args)!=3: await message.answer("Usage: /botenvdel BOT_ID KEY"); return
     try: fleet.delete_environment(message.from_user.id,args[1],args[2]); await message.answer("Environment variable removed.")
-    except FleetError as e: await message.answer(html.escape(str(e)))
+    except FleetError as e: await message.answer(_friendly_html(e), parse_mode="HTML")
 
 @dp.message(Command("botversions"))
 async def cmd_botversions(message: types.Message):
@@ -1230,14 +1834,14 @@ async def cmd_botversions(message: types.Message):
         versions=fleet.file_versions(message.from_user.id,args[1],args[2])
         lines=[f"v{x['version']} — {datetime.fromtimestamp(x['created_at']).strftime('%Y-%m-%d %H:%M')} — /botrestore {args[1]} {args[2]} {x['version']}" for x in versions]
         await message.answer("<b>File versions</b>\n"+html.escape("\n".join(lines) or "No saved versions."),parse_mode="HTML")
-    except FleetError as e: await message.answer(html.escape(str(e)))
+    except FleetError as e: await message.answer(_friendly_html(e), parse_mode="HTML")
 
 @dp.message(Command("botrestore"))
 async def cmd_botrestore(message: types.Message):
     args=(message.text or "").split()
     if len(args)!=4: await message.answer("Usage: /botrestore BOT_ID filename VERSION"); return
     try: fleet.restore_file_version(message.from_user.id,args[1],args[2],int(args[3])); await message.answer("File version restored. Running bot restarted if needed.")
-    except (FleetError,ValueError) as e: await message.answer(html.escape(str(e)))
+    except (FleetError,ValueError) as e: await message.answer(_friendly_html(e), parse_mode="HTML")
 
 @dp.message(Command("newbot"))
 async def cmd_newbot(message: types.Message):
@@ -1246,7 +1850,7 @@ async def cmd_newbot(message: types.Message):
 @dp.message(Command("cancel"))
 async def cmd_cancel(message: types.Message):
     uid = message.from_user.id
-    pending_fleet_token.pop(uid, None); pending_fleet_upload.pop(uid, None); pending_names.pop(uid, None)
+    pending_fleet_token.pop(uid, None); pending_fleet_upload.pop(uid, None); pending_fleet_replace.pop(uid, None); pending_fleet_github.pop(uid, None); pending_names.pop(uid, None)
     await message.answer("Cancelled. Use /start for the menu.")
 
 async def _pick_bot(callback, action, verb):
@@ -1254,15 +1858,14 @@ async def _pick_bot(callback, action, verb):
     bots = fleet.list_bots(uid)
     if not bots:
         pending_fleet_token[uid] = True
-        await callback.message.answer("➕ <b>NO BOTS YET</b>\n━━━━━━━━━━━━━━━━━━\n\nPaste your bot token from @BotFather first. I will verify it, then you can upload files.\nSend /cancel to stop." + FOOTER, parse_mode="HTML")
+        await _show(callback.message, _add_bot_text(), _add_bot_kb())
         await callback.answer(); return
     if len(bots) == 1:
-        callback.data = f"{action}:{bots[0]['id']}"
-        if action == "fleet_upload": await fleet_upload_callback(callback)
-        else: await fleet_files_callback(callback)
+        if action == "fleet_upload": await _ask_fleet_upload(callback, bots[0]['id'])
+        else: await _show_fleet_files(callback, bots[0]['id'])
         return
     rows = [[InlineKeyboardButton(text=f"🤖 {b['name']} (@{b['username']})", callback_data=f"{action}:{b['id']}")] for b in bots]
-    await callback.message.answer(f"Which bot do you want to {verb}?", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await _show(callback.message, f"Which bot do you want to {verb}?", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     await callback.answer()
 
 @dp.callback_query(F.data == "menu_upload")
@@ -1279,32 +1882,207 @@ async def fleet_list_callback(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("fleet_upload:"))
 async def fleet_upload_callback(callback: types.CallbackQuery):
-    bid=callback.data.split(":",1)[1]
-    try: fleet.get_bot(callback.from_user.id,bid)
-    except FleetError as e: await callback.answer(str(e),show_alert=True); return
-    pending_fleet_upload[callback.from_user.id]=bid
-    await callback.message.answer("Send the file to add or replace it in this bot only (e.g. bot.py, config.py).")
+    await _ask_fleet_upload(callback, callback.data.split(":",1)[1])
+
+async def _ask_fleet_upload(callback: types.CallbackQuery, bid: str):
+    try: b = fleet.get_bot(callback.from_user.id,bid)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
     await callback.answer()
+    if b.get('runtime') is None:
+        await _ask_runtime(callback.message, bid, step=True); return
+    await _ask_files(callback.message, callback.from_user.id, bid)
 
 @dp.callback_query(F.data.startswith("fleet_start:"))
 async def fleet_start_callback(callback: types.CallbackQuery):
-    try: result=fleet.start(callback.from_user.id,callback.data.split(":",1)[1])
-    except FleetError as e: await callback.answer(str(e),show_alert=True); return
-    await callback.answer(f"Started (PID {result['pid']})",show_alert=True)
+    try: result=await asyncio.to_thread(fleet.start,callback.from_user.id,callback.data.split(":",1)[1])
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    await callback.answer("▶️ Bot started")
+    await _refresh_card(callback, callback.data.split(":",1)[1])
 
 @dp.callback_query(F.data.startswith("fleet_stop:"))
 async def fleet_stop_callback(callback: types.CallbackQuery):
     try: fleet.stop(callback.from_user.id,callback.data.split(":",1)[1])
-    except FleetError as e: await callback.answer(str(e),show_alert=True); return
-    await callback.answer("Bot stopped",show_alert=True)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    await callback.answer("⏹ Bot stopped")
+    await _refresh_card(callback, callback.data.split(":",1)[1])
+
+@dp.callback_query(F.data.startswith("fleet_restart:"))
+async def fleet_restart_callback(callback: types.CallbackQuery):
+    try: result=await asyncio.to_thread(fleet.restart,callback.from_user.id,callback.data.split(":",1)[1])
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    await callback.answer("🔁 Bot restarted")
+    await _refresh_card(callback, callback.data.split(":",1)[1])
+
+def _uptime_text(bid):
+    up=fleet.uptime_percent(bid)
+    return f" · 📈 {up:.2f}% uptime" if up is not None else ""
+
+def _sched_text(b):
+    h=b.get('restart_hour')
+    return "off" if h is None else f"daily at {h:02d}:00"
+
+def _logs_markup(bid, live):
+    row=[InlineKeyboardButton(text="🔄 Refresh", callback_data=f"flr:{bid}")]
+    if live: row.append(InlineKeyboardButton(text="⏸ Pause live", callback_data=f"fls:{bid}"))
+    return _kb([row,[_back(bid)]], bid)
+
+def _logs_text(logs, live):
+    tag="🔴 live" if live else "⚪ paused"
+    return _hdr("📋",f"LOGS · {tag}")+"<pre>"+html.escape((logs or "No logs yet. Start the bot and they appear here.")[-3000:])+"</pre>"
+
+async def _live_logs(msg, uid, bid, last):
+    """Edit one log message in place every few seconds for about two minutes."""
+    try:
+        for _ in range(30):
+            await asyncio.sleep(4)
+            logs=await asyncio.to_thread(fleet.log_tail,uid,bid)
+            text=_logs_text(logs,True)
+            if text==last: continue
+            try: await msg.edit_text(text,reply_markup=_logs_markup(bid,True),parse_mode="HTML"); last=text
+            except TelegramBadRequest as e:
+                if "not modified" not in str(e).lower(): return
+        logs=await asyncio.to_thread(fleet.log_tail,uid,bid)
+        await msg.edit_text(_logs_text(logs,False),reply_markup=_logs_markup(bid,False),parse_mode="HTML")
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug("live logs ended: %s",e)
+    finally:
+        if live_log_tasks.get((uid,bid)) is asyncio.current_task(): live_log_tasks.pop((uid,bid),None)
+
+def _start_live(msg, uid, bid, text):
+    old=live_log_tasks.pop((uid,bid),None)
+    if old: old.cancel()
+    live_log_tasks[(uid,bid)]=asyncio.create_task(_live_logs(msg,uid,bid,text))
 
 @dp.callback_query(F.data.startswith("fleet_logs:"))
 async def fleet_logs_callback(callback: types.CallbackQuery):
-    bid=callback.data.split(":",1)[1]
-    try: logs=fleet.log_tail(callback.from_user.id,bid)
-    except FleetError as e: await callback.answer(str(e),show_alert=True); return
-    await callback.message.answer("<b>Bot logs</b>\n<pre>"+html.escape(logs[-3500:] or "No logs yet")+"</pre>",parse_mode="HTML")
+    bid=callback.data.split(":",1)[1]; uid=callback.from_user.id
+    try: logs=fleet.log_tail(uid,bid)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    text=_logs_text(logs,True)
+    msg=await _show(callback.message,text,_logs_markup(bid,True))
+    _start_live(msg,uid,bid,text)
     await callback.answer()
+
+@dp.callback_query(F.data.startswith("flr:"))
+async def fleet_logs_refresh_callback(callback: types.CallbackQuery):
+    bid=callback.data.split(":",1)[1]; uid=callback.from_user.id
+    try: logs=fleet.log_tail(uid,bid)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    text=_logs_text(logs,True)
+    try: await callback.message.edit_text(text,reply_markup=_logs_markup(bid,True),parse_mode="HTML")
+    except TelegramBadRequest: pass
+    _start_live(callback.message,uid,bid,text)
+    await callback.answer("Live")
+
+@dp.callback_query(F.data.startswith("fls:"))
+async def fleet_logs_pause_callback(callback: types.CallbackQuery):
+    bid=callback.data.split(":",1)[1]; uid=callback.from_user.id
+    t=live_log_tasks.pop((uid,bid),None)
+    if t: t.cancel()
+    try: logs=fleet.log_tail(uid,bid)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    try: await callback.message.edit_text(_logs_text(logs,False),reply_markup=_logs_markup(bid,False),parse_mode="HTML")
+    except TelegramBadRequest: pass
+    await callback.answer("Paused")
+
+# ---------- auto-restart schedule ----------
+async def _render_sched(callback, bid):
+    try: b=fleet.get_bot(callback.from_user.id,bid)
+    except FleetError as e: await callback.answer(_friendly(e),show_alert=True); return
+    hours=[0,3,4,6,9,12,15,18,21]
+    rows=[]; row=[]
+    for h in hours:
+        mark="✅ " if b.get('restart_hour')==h else ""
+        row.append(InlineKeyboardButton(text=f"{mark}{h:02d}:00",callback_data=f"fsch:{bid}:{h}"))
+        if len(row)==3: rows.append(row); row=[]
+    if row: rows.append(row)
+    rows.append([InlineKeyboardButton(text=("✅ " if b.get('restart_hour') is None else "")+"🚫 Off",callback_data=f"fsch:{bid}:off")])
+    rows.append([InlineKeyboardButton(text="🔙 Back",callback_data=f"fleet_settings:{bid}")])
+    tz=fleet.tz_offset
+    await _show(callback.message,_hdr("⏰","AUTO-RESTART")+f"Now: <b>{_sched_text(b)}</b>\nTimes are server time (UTC{tz:+d}). Only a running bot is restarted."+FOOTER,_kb(rows,bid))
+
+@dp.callback_query(F.data.startswith("fleet_sched:"))
+async def fleet_sched_callback(callback: types.CallbackQuery):
+    await _render_sched(callback,callback.data.split(":",1)[1])
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("fsch:"))
+async def fleet_sched_set_callback(callback: types.CallbackQuery):
+    _,bid,val=callback.data.split(":",2)
+    try: fleet.set_schedule(callback.from_user.id,bid,None if val=="off" else int(val))
+    except (FleetError,ValueError) as e: await callback.answer(_friendly(e),show_alert=True); return
+    await callback.answer("Auto-restart off" if val=="off" else f"Saved: daily at {int(val):02d}:00")
+    await _render_sched(callback,bid)
+
+# ---------- GitHub deploy ----------
+_GITHUB_RE=re.compile(r'^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?:/tree/([A-Za-z0-9_./-]+?))?/?$')
+GITHUB_MAX_BYTES=50*1024*1024
+
+def _parse_github(url):
+    m=_GITHUB_RE.match((url or "").strip())
+    if not m: raise FleetError("Send a public GitHub repo link like https://github.com/user/repo (or .../tree/branch).")
+    return m.group(1),m.group(2),m.group(3)
+
+async def _github_zip(owner, repo, branch):
+    """Download a public repo as a ZIP. Returns (bytes, branch)."""
+    branches=[branch] if branch else ["main","master"]
+    timeout=aiohttp.ClientTimeout(total=90)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for br in branches:
+            async with session.get(f"https://codeload.github.com/{owner}/{repo}/zip/refs/heads/{br}") as resp:
+                if resp.status!=200: continue
+                data=bytearray()
+                async for chunk in resp.content.iter_chunked(1<<16):
+                    data.extend(chunk)
+                    if len(data)>GITHUB_MAX_BYTES: raise FleetError("The repository is bigger than 50 MB.")
+                return bytes(data),br
+    raise FleetError("Could not download that repository. It must be public, and the branch must exist.")
+
+async def _github_deploy(user_id, bid, url, branch_hint, reply):
+    owner,repo,tree_branch=_parse_github(url)
+    branch=branch_hint or tree_branch
+    note=await reply("🐙 Downloading from GitHub…")
+    data,used=await _github_zip(owner,repo,branch)
+    result=await asyncio.to_thread(fleet.save_zip,user_id,bid,data)
+    await asyncio.to_thread(fleet.set_github,user_id,bid,f"https://github.com/{owner}/{repo}",used)
+    lines=[f"✅ Pulled <b>{html.escape(owner)}/{html.escape(repo)}</b> ({html.escape(used)}): {len(result['saved'])} file(s)."]
+    if result['entry']: lines.append(f"🚀 Main file: <code>{html.escape(result['entry'])}</code>"); lines.append(await _fleet_apply(user_id,bid))
+    else: lines.append("⚠️ No main file found (bot.py, main.py, index.js, …).")
+    try: await note.delete()
+    except Exception: pass
+    await _persist_now(0)
+    return "\n".join(lines)
+
+def _gh_kb(bid):
+    return _kb([[InlineKeyboardButton(text="🔄 Pull latest", callback_data=f"fleet_pull:{bid}")],[_back(bid)]], bid)
+
+@dp.callback_query(F.data.startswith("fleet_gh:"))
+async def fleet_gh_callback(callback: types.CallbackQuery):
+    uid=callback.from_user.id; bid=callback.data.split(":",1)[1]
+    try: b=fleet.get_bot(uid,bid)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    pending_fleet_upload.pop(uid,None); pending_fleet_replace.pop(uid,None)
+    pending_fleet_github[uid]=bid
+    cur=f"\nLinked: <code>{html.escape(b['github_url'])}</code> ({html.escape(b.get('github_branch') or 'main')})" if b.get('github_url') else ""
+    await _show(callback.message,_hdr("🐙","GITHUB DEPLOY")+"Send a public repo link, e.g. <code>https://github.com/user/repo</code> "
+                "or <code>https://github.com/user/repo/tree/dev</code> for a branch."+cur+FOOTER,
+                _gh_kb(bid) if b.get('github_url') else _kb([[_back(bid)]],bid))
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("fleet_pull:"))
+async def fleet_pull_callback(callback: types.CallbackQuery):
+    uid=callback.from_user.id; bid=callback.data.split(":",1)[1]
+    try: b=fleet.get_bot(uid,bid)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    if not b.get('github_url'): await callback.answer("No GitHub repo linked yet.",show_alert=True); return
+    await callback.answer()
+    try: text=await _github_deploy(uid,bid,b['github_url'],b.get('github_branch'),callback.message.answer)
+    except FleetError as e: text=_friendly_html(e)
+    except Exception as e:
+        logger.error(f"github pull failed: {e}",exc_info=True); text=_oops("The GitHub pull failed.","Wait a minute and tap Pull latest again.")
+    await _show(callback.message, text+FOOTER,reply_markup=_fleet_kb(bid),parse_mode="HTML")
 
 @dp.message(F.text & ~F.text.startswith("/"))
 async def handle_file_name_text(message: types.Message):
@@ -1318,9 +2096,18 @@ async def handle_file_name_text(message: types.Message):
             verified = await fleet.verify_token(token)
             record = fleet.add_verified(user_id, token, verified)
             pending_fleet_token.pop(user_id, None)
-            await message.answer(f"✅ Verified @{html.escape(record['username'])} ({html.escape(record['name'])}). Now open /mybots and upload its files\n\n💎 Developed by Marvel 🚀", parse_mode="HTML")
+            await _ask_runtime(message, record['id'], step=True,
+                               prefix=f"✅ Verified <b>@{html.escape(record['username'])}</b> ({html.escape(record['name'])})\n\n")
         except FleetError as e:
-            await message.answer(f"❌ {html.escape(str(e))} Send a valid token or /cancel.", parse_mode="HTML")
+            await message.answer(_friendly_html(e) + "\n\nSend the token again, or tap Cancel below.", reply_markup=_add_bot_kb(), parse_mode="HTML")
+        return
+    if user_id in pending_fleet_github:
+        bid=pending_fleet_github.pop(user_id)
+        try: text=await _github_deploy(user_id,bid,(message.text or "").strip(),None,message.answer)
+        except FleetError as e: text=_friendly_html(e)
+        except Exception as e:
+            logger.error(f"github deploy failed: {e}",exc_info=True); text=_oops("The GitHub deploy failed.","Check the link is public, then send it again.")
+        await message.answer(text+FOOTER,reply_markup=_fleet_kb(bid),parse_mode="HTML")
         return
     if user_id in banned_users or (bot_locked and user_id not in admin_ids):
         return
@@ -1375,6 +2162,78 @@ async def _save_named_data_file(message, document, file_name):
     await message.answer(f"✅ Saved as <code>{html.escape(file_name)}</code>." + _stage_text(user_id),
                          reply_markup=_stage_keyboard(user_id), parse_mode="HTML")
 
+async def _download_document(document) -> bytes:
+    file = await bot.get_file(document.file_id)
+    stream = await bot.download_file(file.file_path)
+    return stream.read() if hasattr(stream, 'read') else bytes(stream)
+
+def _fleet_kb(bid):
+    return _kb([[InlineKeyboardButton(text="📂 Files", callback_data=f"fleet_files:{bid}"), InlineKeyboardButton(text="📋 Logs", callback_data=f"fleet_logs:{bid}")],
+                [InlineKeyboardButton(text="🤖 My bot", callback_data=f"fleet_manage:{bid}")]], bid)
+
+async def _fleet_apply(user_id, bid):
+    """Restart the bot if it is running, start it if it is not. Returns a short status line."""
+    try:
+        if fleet.is_running(bid):
+            await asyncio.to_thread(fleet.stop, user_id, bid)
+        result = await asyncio.to_thread(fleet.start, user_id, bid)
+        return f"▶️ Bot is running (PID {result['pid']})."
+    except FleetError as e:
+        return f"⚠️ Not started: {html.escape(str(e))}"
+
+async def _handle_fleet_document(message, document):
+    """Upload for a fleet bot: a single file, a ZIP of the whole bot, or a replacement for a chosen file."""
+    user_id = message.from_user.id
+    replace = pending_fleet_replace.pop(user_id, None)
+    bid = replace[0] if replace else pending_fleet_upload.pop(user_id)
+    file_name = os.path.basename((document.file_name or 'file').replace('\\', '/')) or 'file'
+    if document.file_size and document.file_size > TELEGRAM_DOWNLOAD_LIMIT:
+        await message.answer(_oops("That file is over Telegram's 20 MB limit.","Send a smaller file, or use GitHub deploy for big projects."), parse_mode="HTML")
+        return
+    try:
+        data = await _download_document(document)
+        if replace:
+            target = replace[1]
+            await asyncio.to_thread(fleet.save_file, user_id, bid, target, data, restart=False)
+            status = await _fleet_apply(user_id, bid) if fleet.is_running(bid) else "Tap ▶️ Start in Manage bot when ready."
+            await message.answer(f"✅ Replaced <code>{html.escape(target)}</code> with your new file.\n{status}" + FOOTER,
+                                 reply_markup=_fleet_kb(bid), parse_mode="HTML")
+        elif file_name.lower().endswith('.zip'):
+            note = await message.answer("📦 Unpacking your ZIP…")
+            result = await asyncio.to_thread(fleet.save_zip, user_id, bid, data)
+            lines = [f"✅ Unpacked <b>{len(result['saved'])}</b> file(s) from <code>{html.escape(file_name)}</code>."]
+            if result['entry']:
+                lines.append(f"🚀 Main file: <code>{html.escape(result['entry'])}</code>")
+            elif result.get('other_runtime'):
+                lines.append(f"⚠️ These look like <b>{RUNTIME_LABELS[result['other_runtime']]}</b> files, but this bot is set to another language. "
+                             f"Tap 🔤 Language in Manage bot to switch.")
+            else:
+                lines.append("⚠️ No main file found (bot.py, main.py, index.js, …).")
+            if result['skipped']:
+                shown = ', '.join(html.escape(x) for x in result['skipped'][:8])
+                more = f" +{len(result['skipped'])-8} more" if len(result['skipped']) > 8 else ""
+                lines.append(f"⏭ Skipped (unsafe name or path, or too big): {shown}{more}")
+            if result['entry']:
+                lines.append(await _fleet_apply(user_id, bid))
+            try: await note.delete()
+            except Exception: pass
+            await message.answer("\n".join(lines) + FOOTER, reply_markup=_fleet_kb(bid), parse_mode="HTML")
+        else:
+            was_running = fleet.is_running(bid)
+            await asyncio.to_thread(fleet.save_file, user_id, bid, file_name, data, restart=False)
+            if was_running or file_name.lower().endswith(('.py', '.js', '.mjs', '.cjs')):
+                status = await _fleet_apply(user_id, bid)
+            else:
+                status = "Tap ▶️ Start in Manage bot when ready."
+            await message.answer(f"✅ Saved <code>{html.escape(file_name)}</code> to this bot.\n{status}" + FOOTER,
+                                 reply_markup=_fleet_kb(bid), parse_mode="HTML")
+        await _persist_now(0)
+    except FleetError as e:
+        await message.answer(_friendly_html(e), parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"fleet upload failed: {e}", exc_info=True)
+        await message.answer(_oops("The upload didn't go through.","Send the file once more, or use GitHub deploy."), parse_mode="HTML")
+
 @dp.message(F.document)
 async def handle_document(message: types.Message):
     user_id = message.from_user.id
@@ -1388,17 +2247,8 @@ async def handle_document(message: types.Message):
         return
     
     document = message.document
-    if user_id in pending_fleet_upload:
-        bid = pending_fleet_upload.pop(user_id)
-        file_name = os.path.basename((document.file_name or 'file').replace('\\', '/')) or 'file'
-        try:
-            file = await bot.get_file(document.file_id)
-            stream = await bot.download_file(file.file_path)
-            data = stream.read() if hasattr(stream, 'read') else bytes(stream)
-            fleet.save_file(user_id, bid, file_name, data)
-            await message.answer(f"✅ Saved <code>{html.escape(file_name)}</code> to this bot only. Restart it from /mybots to apply changes\n\n💎 Developed by Marvel 🚀", parse_mode="HTML")
-        except FleetError as e:
-            await message.answer(f"❌ {html.escape(str(e))}", parse_mode="HTML")
+    if user_id in pending_fleet_replace or user_id in pending_fleet_upload:
+        await _handle_fleet_document(message, document)
         return
     file_name = os.path.basename((document.file_name or '').replace('\\', '/')) or 'file'
     chosen = pending_names.pop(user_id, None)
@@ -3812,10 +4662,23 @@ async def fleet_alert_loop():
                 try:
                     await bot.send_message(int(item['owner_id']),
                         f"⚠️ Your hosted bot <b>{html.escape(item['name'])}</b> repeatedly crashed and was paused.\n"
-                        f"Open /mybots → Logs to inspect the error, then fix the file and restart it\n\n💎 Developed by Marvel 🚀",parse_mode="HTML")
+                        f"Open /mybots → Logs to inspect the error, then fix the file and restart it" + FOOTER,parse_mode="HTML")
                 except Exception as e: logger.warning("Could not deliver fleet crash alert: %s",e)
         except Exception as e: logger.warning("Fleet alert monitor failed: %s",e)
         await asyncio.sleep(45)
+
+async def fleet_schedule_notify_loop():
+    """Tell customers when their daily auto-restart ran."""
+    while True:
+        try:
+            for ev in await asyncio.to_thread(fleet.pop_schedule_events):
+                try:
+                    msg=(f"⏰ Your bot <b>{html.escape(ev['name'])}</b> was restarted by its daily schedule." if ev['ok']
+                         else f"⚠️ The scheduled restart of <b>{html.escape(ev['name'])}</b> failed. Open /mybots to check it.")
+                    await bot.send_message(ev['owner_id'],msg+FOOTER,parse_mode="HTML")
+                except Exception as e: logger.warning("Could not deliver schedule notice: %s",e)
+        except Exception as e: logger.warning("Schedule notifier failed: %s",e)
+        await asyncio.sleep(30)
 
 async def keep_alive():
     """Pings itself so the Render free service does not go to sleep"""
@@ -3864,6 +4727,7 @@ async def main():
             types.BotCommand(command="start", description="Main menu"),
             types.BotCommand(command="addbot", description="Add a bot (send token first)"),
             types.BotCommand(command="mybots", description="Manage your bots"),
+            types.BotCommand(command="guide", description="Full user guide"),
             types.BotCommand(command="term", description="Terminal"),
             types.BotCommand(command="backup", description="Download backup"),
             types.BotCommand(command="mydb", description="My database"),
@@ -3881,6 +4745,7 @@ async def main():
         asyncio.create_task(restore_running_scripts()),
         asyncio.create_task(_notify_owner_storage_status()),
         asyncio.create_task(fleet_alert_loop()),
+        asyncio.create_task(fleet_schedule_notify_loop()),
     ]
 
         # Render sends SIGTERM before a redeploy: save everything to MongoDB first

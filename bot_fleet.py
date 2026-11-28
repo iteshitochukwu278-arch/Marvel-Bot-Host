@@ -6,14 +6,32 @@ It intentionally does not execute uploaded code in a security sandbox; deploy be
 container/OS isolation before accepting untrusted public workloads.
 """
 from __future__ import annotations
-import asyncio, base64, hashlib, json, os, re, sqlite3, subprocess, sys, time, threading, signal, shutil, zipfile, tempfile
+import asyncio, base64, hashlib, io, json, os, re, sqlite3, subprocess, sys, time, threading, signal, shutil, zipfile, tempfile
 from pathlib import Path
 from typing import Optional
 import aiohttp
 from cryptography.fernet import Fernet
 
 BOT_ID_RE = re.compile(r"^[a-f0-9]{12}$")
-SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_. -]{1,100}$")
+# One part of a file path: any characters (letters in any language, spaces, brackets, ...) except
+# control characters and the few that are unsafe in paths on Linux/Windows.
+SAFE_NAME_RE = re.compile(r'^[^\x00-\x1f\x7f/\\:*?"<>|]{1,150}$')
+# Folders that are generated at runtime: never listed, never accepted from ZIPs, never backed up.
+HIDDEN_DIRS = {'.packages', 'node_modules', '__pycache__', '.git', 'venv', '.venv', '.cache', '.npm'}
+# Clutter that ZIP tools add; silently ignored.
+ZIP_JUNK_DIRS = HIDDEN_DIRS | {'__MACOSX', '.idea', '.vscode'}
+ZIP_JUNK_FILES = {'.DS_Store', 'Thumbs.db', 'desktop.ini'}
+ZIP_MAX_FILES = max(1, int(os.getenv('BOT_ZIP_MAX_FILES', '3000')))
+ZIP_MAX_TOTAL_BYTES = max(1, int(os.getenv('BOT_ZIP_MAX_MB', '150'))) * 1024 * 1024
+SEND_MAX_BYTES = 50 * 1024 * 1024   # Telegram's limit for files a bot sends
+FILE_MAX_BYTES = 25 * 1024 * 1024
+# Main-file names, in order of preference, when a bot has several scripts.
+ENTRY_NAMES = ('bot.py', 'main.py', 'app.py', 'run.py', 'start.py', 'index.py', '__main__.py',
+               'bot.js', 'index.js', 'main.js', 'app.js', 'server.js', 'bot.mjs', 'index.mjs')
+NOT_ENTRY = {'__init__.py', 'setup.py', 'config.py', 'settings.py', 'conftest.py', 'config.js'}
+RUNNABLE_SUFFIXES = ('.py', '.js', '.mjs', '.cjs')
+RUNTIME_SUFFIXES = {'python': ('.py',), 'node': ('.js', '.mjs', '.cjs')}
+RUNTIME_LABELS = {'python': 'Python', 'node': 'Node.js'}
 
 class FleetError(Exception): pass
 
@@ -42,6 +60,14 @@ class BotFleet:
         self.backup_interval = max(3600, int(os.getenv("BOT_BACKUP_INTERVAL_SECONDS", "86400")))
         self.backup_retention = max(1, int(os.getenv("BOT_BACKUP_RETENTION", "7")))
         self._last_backup = {}
+        self.tz_offset = int(os.getenv("HOST_TZ_OFFSET", "0"))          # hours added to UTC for the auto-restart schedule
+        self.storage_limit_mb = max(1, int(os.getenv("BOT_STORAGE_MB", "500")))
+        self._up_add: dict[str, float] = {}
+        self._tot_add: dict[str, float] = {}
+        self._last_flush = time.time()
+        self._last_schedule_check = 0.0
+        self.schedule_events: list[dict] = []
+        self.extra_env = None    # optional callable(bot_id, db_slot) -> dict of extra variables (database)
         self._init_db()
         self._monitor_thread = threading.Thread(target=self._monitor, name="fleet-supervisor", daemon=True)
         self._monitor_thread.start()
@@ -68,6 +94,16 @@ class BotFleet:
             if 'plan_name' not in cols: c.execute("ALTER TABLE fleet_accounts ADD COLUMN plan_name TEXT NOT NULL DEFAULT 'free'")
             if 'expires_at' not in cols: c.execute('ALTER TABLE fleet_accounts ADD COLUMN expires_at REAL')
             c.execute("CREATE TABLE IF NOT EXISTS fleet_alerts (bot_id TEXT PRIMARY KEY, status TEXT NOT NULL, notified_at REAL NOT NULL)")
+            bot_cols={r[1] for r in c.execute('PRAGMA table_info(hosted_bots)').fetchall()}
+            # runtime: 'python' | 'node' | NULL (= detect from files). db_slot: server key, '' = no database, NULL = not chosen yet.
+            if 'runtime' not in bot_cols: c.execute('ALTER TABLE hosted_bots ADD COLUMN runtime TEXT')
+            if 'db_slot' not in bot_cols: c.execute('ALTER TABLE hosted_bots ADD COLUMN db_slot TEXT')
+            if 'github_url' not in bot_cols: c.execute('ALTER TABLE hosted_bots ADD COLUMN github_url TEXT')
+            if 'github_branch' not in bot_cols: c.execute('ALTER TABLE hosted_bots ADD COLUMN github_branch TEXT')
+            if 'restart_hour' not in bot_cols: c.execute('ALTER TABLE hosted_bots ADD COLUMN restart_hour INTEGER')
+            if 'last_auto_restart' not in bot_cols: c.execute('ALTER TABLE hosted_bots ADD COLUMN last_auto_restart REAL')
+            if 'up_seconds' not in bot_cols: c.execute('ALTER TABLE hosted_bots ADD COLUMN up_seconds REAL NOT NULL DEFAULT 0')
+            if 'tracked_seconds' not in bot_cols: c.execute('ALTER TABLE hosted_bots ADD COLUMN tracked_seconds REAL NOT NULL DEFAULT 0')
 
     def _bot_dir(self, bot_id: str) -> Path:
         if not BOT_ID_RE.fullmatch(bot_id): raise FleetError('Invalid bot ID')
@@ -148,7 +184,7 @@ class BotFleet:
 
     def list_bots(self, owner_id: int):
         with self._conn() as c:
-            rows = c.execute('SELECT id,name,username,status,disabled,created_at FROM hosted_bots WHERE owner_id=? ORDER BY created_at',
+            rows = c.execute('SELECT id,name,username,status,disabled,created_at,runtime,db_slot FROM hosted_bots WHERE owner_id=? ORDER BY created_at',
                              (owner_id,)).fetchall()
         return [dict(r) for r in rows]
 
@@ -160,37 +196,270 @@ class BotFleet:
         d = dict(row); d.pop('token_enc', None)
         return d
 
+    def set_runtime(self, owner_id: int, bot_id: str, runtime: str):
+        """Choose Python or Node.js for a bot. A running bot is restarted with the new choice."""
+        self._check_writable(owner_id, bot_id)
+        if runtime not in RUNTIME_LABELS: raise FleetError('Choose Python or Node.js.')
+        with self._conn() as c: c.execute('UPDATE hosted_bots SET runtime=? WHERE id=?', (runtime, bot_id))
+        return self._restart_if_running(owner_id, bot_id)
+
+    def set_db_slot(self, owner_id: int, bot_id: str, slot_key: str):
+        """Remember the database server of a bot ('' = no database). Can be chosen once."""
+        bot = self._check_writable(owner_id, bot_id)
+        if bot.get('db_slot') is not None: raise FleetError('The database server of this bot is already chosen.')
+        if not re.fullmatch(r'[a-f0-9]{12}|', slot_key or ''): raise FleetError('Invalid database server.')
+        with self._conn() as c: c.execute('UPDATE hosted_bots SET db_slot=? WHERE id=? AND db_slot IS NULL', (slot_key or '', bot_id))
+
+    def db_slot_counts(self):
+        """{server key: number of bots using it} - used to balance and limit database servers."""
+        with self._conn() as c:
+            rows = c.execute("SELECT db_slot,COUNT(*) AS n FROM hosted_bots WHERE db_slot IS NOT NULL AND db_slot!='' GROUP BY db_slot").fetchall()
+        return {r['db_slot']: int(r['n']) for r in rows}
+
+    def _bot_row(self, bot_id: str):
+        with self._conn() as c:
+            row = c.execute('SELECT runtime,db_slot FROM hosted_bots WHERE id=?', (bot_id,)).fetchone()
+        return dict(row) if row else {'runtime': None, 'db_slot': None}
+
     def _token(self, bot_id: str):
         with self._conn() as c:
             row = c.execute('SELECT token_enc FROM hosted_bots WHERE id=?', (bot_id,)).fetchone()
         if not row: raise FleetError('Bot not found')
         return self.fernet.decrypt(row['token_enc'].encode()).decode()
 
+    # ------------------------------------------------------------------ file paths
+    def _safe_rel(self, rel: str) -> str:
+        """Validate a path relative to a bot folder (e.g. "bot.py" or "handlers/start.py")."""
+        rel = str(rel or '').replace('\\', '/').strip('/')
+        parts = rel.split('/') if rel else []
+        if not parts or len(parts) > 20 or len(rel) > 500:
+            raise FleetError('Unsafe filename')
+        for part in parts:
+            if part in ('', '.', '..') or part != part.strip() or not SAFE_NAME_RE.fullmatch(part):
+                raise FleetError('Unsafe filename')
+        if any(part in HIDDEN_DIRS for part in parts[:-1]):
+            raise FleetError('Unsafe filename')
+        return '/'.join(parts)
+
+    _safe_file = _safe_rel
+
+    def _path(self, bot_id: str, rel: str) -> Path:
+        folder = self._bot_dir(bot_id)
+        path = (folder / self._safe_rel(rel)).resolve()
+        if folder not in path.parents:
+            raise FleetError('Invalid file path')
+        return path
+
+    @staticmethod
+    def _allowed_type(rel: str) -> bool:
+        """Every file type is accepted (libraries, data, assets, compiled modules, ...);
+        only runtime-generated or temporary names are refused."""
+        name = rel.rsplit('/', 1)[-1]
+        return name not in {'.token', 'bot.log', 'runtime.env'} and not name.endswith(('.uploading', '.restoring'))
+
+    @staticmethod
+    def file_key(rel: str) -> str:
+        """Short stable key for a file, small enough for Telegram button data."""
+        return hashlib.sha1(rel.encode()).hexdigest()[:10]
+
+    def file_by_key(self, owner_id: int, bot_id: str, key: str) -> str:
+        for rel in self.files(owner_id, bot_id):
+            if self.file_key(rel) == key:
+                return rel
+        raise FleetError('File not found. It may have been deleted already.')
+
+    def file_size(self, owner_id: int, bot_id: str, rel: str) -> int:
+        self.get_bot(owner_id, bot_id)
+        path = self._path(bot_id, rel)
+        return path.stat().st_size if path.is_file() else 0
+
     def files(self, owner_id: int, bot_id: str):
+        """All customer files of a bot as relative paths (top-level files first)."""
         self.get_bot(owner_id, bot_id)
         folder = self._bot_dir(bot_id)
-        return sorted(p.name for p in folder.iterdir() if p.is_file() and p.name != '.token')
+        out = []
+        for root, dirs, names in os.walk(folder):
+            dirs[:] = [d for d in dirs if d not in HIDDEN_DIRS]
+            for name in names:
+                if name == '.token' or name.startswith('bot.log') or name.endswith(('.uploading', '.restoring')):
+                    continue
+                out.append((Path(root) / name).relative_to(folder).as_posix())
+        return sorted(out, key=lambda r: (r.count('/'), r.lower()))
 
-    def save_file(self, owner_id: int, bot_id: str, filename: str, data: bytes, max_bytes=25*1024*1024):
+    def _check_writable(self, owner_id: int, bot_id: str):
         bot = self.get_bot(owner_id, bot_id)
         if self.account(owner_id)['suspended']: raise FleetError('Your hosting account is suspended.')
         if bot['disabled']: raise FleetError('This bot has been disabled by an administrator.')
-        if not SAFE_NAME_RE.fullmatch(filename) or filename in {'.','..'} or '/' in filename or '\\' in filename:
-            raise FleetError('Unsafe filename')
-        if len(data) > max_bytes: raise FleetError('File exceeds the upload size limit.')
-        if not filename.lower().endswith(('.py','.js','.json','.txt','.yaml','.yml','.env','.cfg','.ini','.csv','.db')):
-            raise FleetError('Unsupported file type')
-        path = self._bot_dir(bot_id) / filename
-        if path.exists(): self._snapshot_file(bot_id, filename, path)
-        tmp = path.with_suffix(path.suffix + '.uploading')
-        tmp.write_bytes(data); os.replace(tmp, path)
-        self._restart_if_running(owner_id, bot_id)
-        return filename
+        return bot
 
-    def _safe_file(self, filename: str) -> str:
-        if not SAFE_NAME_RE.fullmatch(filename) or filename in {'.','..'} or '/' in filename or '\\' in filename:
-            raise FleetError('Unsafe filename')
-        return filename
+    def _write_file(self, bot_id: str, rel: str, data: bytes):
+        path = self._path(bot_id, rel)
+        if path.is_dir(): raise FleetError(f'{rel} is a folder.')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists(): self._snapshot_file(bot_id, rel, path)
+        tmp = path.with_name(path.name + '.uploading')
+        tmp.write_bytes(data); os.replace(tmp, path)
+
+    def save_file(self, owner_id: int, bot_id: str, filename: str, data: bytes, max_bytes=FILE_MAX_BYTES, restart=True):
+        self._check_writable(owner_id, bot_id)
+        rel = self._safe_rel(filename)
+        if len(data) > max_bytes: raise FleetError('File exceeds the upload size limit.')
+        if not self._allowed_type(rel): raise FleetError('Unsupported file type')
+        self._write_file(bot_id, rel, data)
+        if restart: self._restart_if_running(owner_id, bot_id)
+        return rel
+
+    def save_zip(self, owner_id: int, bot_id: str, data: bytes):
+        """Unpack an uploaded ZIP into the bot folder.
+
+        A single wrapping folder (e.g. "MyBot-main/") is removed so the main files land at the top.
+        Existing files with the same name are replaced (the old copy is kept as a version);
+        other existing files are left alone. Returns {'saved': [...], 'skipped': [...], 'entry': name|None}.
+        """
+        self._check_writable(owner_id, bot_id)
+        try:
+            archive = zipfile.ZipFile(io.BytesIO(data))
+        except zipfile.BadZipFile:
+            raise FleetError('That is not a valid ZIP file.')
+        saved, skipped = [], []
+        with archive:
+            entries = []
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                if info.flag_bits & 0x1:
+                    raise FleetError('Password-protected ZIP files are not supported.')
+                raw = info.filename.replace('\\', '/')
+                parts = [x for x in raw.split('/') if x not in ('', '.')]
+                if not parts:
+                    continue
+                if any(x in ZIP_JUNK_DIRS for x in parts[:-1]) or parts[-1] in ZIP_JUNK_FILES or parts[-1].startswith('._'):
+                    continue
+                if '..' in parts or ((info.external_attr >> 16) & 0o170000) == 0o120000:   # traversal / symlink
+                    skipped.append(raw); continue
+                entries.append((parts, info))
+            if not entries:
+                raise FleetError('The ZIP file has no usable files.')
+            # Strip wrapping folders: "MyBot-main/bot.py" -> "bot.py".
+            while all(len(p) > 1 for p, _ in entries) and len({p[0] for p, _ in entries}) == 1:
+                entries = [(p[1:], i) for p, i in entries]
+            if len(entries) > ZIP_MAX_FILES:
+                raise FleetError(f'The ZIP has too many files (max {ZIP_MAX_FILES}).')
+            if sum(i.file_size for _, i in entries) > ZIP_MAX_TOTAL_BYTES:
+                raise FleetError(f'The ZIP is too large when unpacked (max {ZIP_MAX_TOTAL_BYTES // 1048576} MB).')
+            total = 0
+            for parts, info in entries:
+                rel = '/'.join(parts)
+                try:
+                    rel = self._safe_rel(rel)
+                except FleetError:
+                    skipped.append(rel); continue
+                if not self._allowed_type(rel) or info.file_size > FILE_MAX_BYTES:
+                    skipped.append(rel); continue
+                with archive.open(info) as src:
+                    content = src.read(info.file_size + 1)
+                total += len(content)
+                if len(content) != info.file_size or total > ZIP_MAX_TOTAL_BYTES:
+                    raise FleetError('The ZIP file is damaged or its sizes are wrong.')
+                try:
+                    self._write_file(bot_id, rel, content)
+                    saved.append(rel)
+                except (FleetError, OSError):
+                    skipped.append(rel)
+        if not saved:
+            raise FleetError('No supported files were found in the ZIP.')
+        folder = self._bot_dir(bot_id)
+        runtime = self._bot_row(bot_id).get('runtime')
+        entry = self._entry(folder, runtime)
+        found = self.runtime_of(self._entry(folder)) if not entry else None   # e.g. a Node bot uploaded as Python
+        return {'saved': saved, 'skipped': skipped,
+                'entry': entry.relative_to(folder).as_posix() if entry else None,
+                'other_runtime': found if found and found != runtime else None}
+
+    def file_path(self, owner_id: int, bot_id: str, rel: str) -> Path:
+        """Absolute path of one customer file, for downloading it."""
+        self.get_bot(owner_id, bot_id)
+        path = self._path(bot_id, rel)
+        if not path.is_file(): raise FleetError('File not found.')
+        if path.stat().st_size > SEND_MAX_BYTES: raise FleetError('This file is bigger than 50 MB, Telegram cannot send it.')
+        return path
+
+    def export_zip(self, owner_id: int, bot_id: str) -> Path:
+        """Pack every current file of the bot (keeping folders) into a temporary ZIP.
+        Generated folders (installed packages, node_modules, caches), logs and secrets are left out.
+        The caller deletes the returned file after sending it."""
+        bot = self.get_bot(owner_id, bot_id)
+        folder = self._bot_dir(bot_id)
+        names = self.files(owner_id, bot_id)
+        if not names: raise FleetError('This bot has no files yet.')
+        fd, tmp = tempfile.mkstemp(prefix=f"{bot['username']}-", suffix='.zip'); os.close(fd)
+        tmp = Path(tmp)
+        try:
+            with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as z:
+                for rel in names:
+                    try: z.write(folder / rel, arcname=rel)
+                    except OSError: pass     # file vanished while the bot was running
+            if tmp.stat().st_size > SEND_MAX_BYTES:
+                raise FleetError('The ZIP is bigger than 50 MB, Telegram cannot send it. Download single files instead.')
+        except Exception:
+            tmp.unlink(missing_ok=True); raise
+        return tmp
+
+    @staticmethod
+    def runtime_of(path: Optional[Path]):
+        if not path: return None
+        return 'python' if path.suffix.lower() == '.py' else 'node'
+
+    def main_file(self, owner_id: int, bot_id: str):
+        bot = self.get_bot(owner_id, bot_id)
+        folder = self._bot_dir(bot_id)
+        entry = self._entry(folder, bot.get('runtime'))
+        return entry.relative_to(folder).as_posix() if entry else None
+
+    def _entry(self, folder: Path, runtime: Optional[str] = None):
+        """Pick the script to run: package.json "main", a known name, a polling script, then anything runnable.
+        With a runtime ('python' / 'node') only scripts of that language are considered."""
+        suffixes = RUNTIME_SUFFIXES.get(runtime, RUNNABLE_SUFFIXES)
+        pkg = folder / 'package.json'
+        if pkg.is_file() and runtime != 'python':
+            try:
+                main = json.loads(pkg.read_text(encoding='utf-8', errors='replace')).get('main')
+                if isinstance(main, str) and main.lower().endswith(('.js', '.mjs', '.cjs')):
+                    target = (folder / self._safe_rel(main)).resolve()
+                    if folder in target.parents and target.is_file():
+                        return target
+            except (ValueError, FleetError, OSError, AttributeError):
+                pass
+        top = sorted((p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in suffixes),
+                     key=lambda p: p.name.lower())
+        by_name = {p.name.lower(): p for p in top}
+        for name in ENTRY_NAMES:
+            if name in by_name:
+                return by_name[name]
+        candidates = [p for p in top if p.name.lower() not in NOT_ENTRY]
+        if len(candidates) == 1:
+            return candidates[0]
+        markers = ('polling', '__main__', 'run_until_disconnected', 'app.run(', '.launch(', 'client.run(')
+        for p in candidates:
+            try:
+                text = p.read_text(encoding='utf-8', errors='replace')[:200000]
+            except OSError:
+                continue
+            if any(m in text for m in markers):
+                return p
+        if candidates:
+            return candidates[0]
+        # Nothing at the top: look one or two folders down for a known main-file name.
+        nested = []
+        for root, dirs, names in os.walk(folder):
+            dirs[:] = [d for d in dirs if d not in HIDDEN_DIRS]
+            depth = len(Path(root).relative_to(folder).parts)
+            if depth == 0 or depth > 2:
+                continue
+            for n in names:
+                if n.lower() in ENTRY_NAMES and n.lower().endswith(suffixes):
+                    nested.append((depth, ENTRY_NAMES.index(n.lower()), Path(root) / n))
+        return min(nested)[2] if nested else None
 
     def _snapshot_file(self, bot_id: str, filename: str, path: Path):
         """Keep a bounded, content-addressed version before replacing a file."""
@@ -214,33 +483,76 @@ class BotFleet:
                 c.execute('DELETE FROM bot_file_versions WHERE bot_id=? AND filename=? AND version=?', (bot_id, filename, old['version']))
 
     def file_versions(self, owner_id: int, bot_id: str, filename: str):
-        self.get_bot(owner_id, bot_id); self._safe_file(filename)
+        self.get_bot(owner_id, bot_id); filename=self._safe_rel(filename)
         with self._conn() as c:
             rows=c.execute('SELECT version,sha256,created_at FROM bot_file_versions WHERE bot_id=? AND filename=? ORDER BY version DESC', (bot_id,filename)).fetchall()
         return [dict(r) for r in rows]
 
     def restore_file_version(self, owner_id: int, bot_id: str, filename: str, version: int):
-        self.get_bot(owner_id, bot_id); self._safe_file(filename)
+        self._check_writable(owner_id, bot_id); filename=self._safe_rel(filename)
         with self._conn() as c:
             row=c.execute('SELECT backup_path FROM bot_file_versions WHERE bot_id=? AND filename=? AND version=?', (bot_id,filename,int(version))).fetchone()
         if not row or not Path(row['backup_path']).is_file(): raise FleetError('That file version is unavailable.')
-        folder=self._bot_dir(bot_id); target=folder/filename
+        target=self._path(bot_id,filename); target.parent.mkdir(parents=True,exist_ok=True)
         if target.exists(): self._snapshot_file(bot_id,filename,target)
-        tmp=target.with_suffix(target.suffix+'.restoring'); shutil.copy2(row['backup_path'],tmp); os.replace(tmp,target)
+        tmp=target.with_name(target.name+'.restoring'); shutil.copy2(row['backup_path'],tmp); os.replace(tmp,target)
         self._restart_if_running(owner_id,bot_id)
         return filename
 
     def delete_file(self, owner_id: int, bot_id: str, filename: str):
-        self.get_bot(owner_id,bot_id); self._safe_file(filename)
+        self.get_bot(owner_id,bot_id); filename=self._safe_rel(filename)
         if filename in {'.token','bot.log'}: raise FleetError('This file cannot be deleted from the file manager.')
-        path=self._bot_dir(bot_id)/filename
+        folder=self._bot_dir(bot_id); path=self._path(bot_id,filename)
         if not path.is_file(): raise FleetError('File not found.')
-        self._snapshot_file(bot_id,filename,path); path.unlink(); self._restart_if_running(owner_id,bot_id)
+        self._snapshot_file(bot_id,filename,path); path.unlink()
+        parent=path.parent
+        while parent!=folder and folder in parent.parents:   # tidy up folders left empty
+            try:
+                if any(x.name not in HIDDEN_DIRS for x in parent.iterdir()): break
+                shutil.rmtree(parent)
+            except OSError: break
+            parent=parent.parent
+        return self._restart_if_running(owner_id,bot_id)
 
     def _restart_if_running(self, owner_id: int, bot_id: str):
+        """Restart a running bot so changes apply. Returns 'restarted', 'stopped' (no runnable file left) or None."""
         proc=self.processes.get(bot_id)
         if proc and proc.poll() is None:
-            self.stop(owner_id,bot_id); self.start(owner_id,bot_id)
+            self.stop(owner_id,bot_id)
+            try: self.start(owner_id,bot_id)
+            except FleetError: return 'stopped'
+            return 'restarted'
+        return None
+
+    def is_running(self, bot_id: str) -> bool:
+        proc=self.processes.get(bot_id)
+        return bool(proc and proc.poll() is None)
+
+    def delete_bot(self, owner_id: int, bot_id: str, admin: bool = False):
+        """Stop a bot for good and remove it with all its files, versions, backups and settings.
+
+        After this the bot cannot run or be restored by the supervisor/restarts. The owner can
+        add the same Telegram bot again later with /addbot, which starts from an empty folder.
+        """
+        bot=self.get_bot(owner_id,bot_id,admin=admin)
+        if bot['disabled'] and not admin:
+            raise FleetError('This bot was disabled by an administrator. Contact support to remove it.')
+        with self._lock:
+            self.stop(int(bot['owner_id']),bot_id,admin=True)
+            if os.getenv('BOT_EXECUTION_MODE','docker').strip().lower()=='docker':
+                try:
+                    subprocess.run(['docker','rm','-f',f'hostbot-{bot_id}'],
+                                   env={k: os.environ[k] for k in os.environ if k in ('PATH','HOME','DOCKER_HOST','DOCKER_CONTEXT','DOCKER_CERT_PATH','DOCKER_TLS_VERIFY','SYSTEMROOT')},
+                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15,check=False)
+                except Exception: pass
+            with self._conn() as c:
+                for table in ('bot_environment','bot_file_versions','bot_backups','fleet_alerts'):
+                    c.execute(f'DELETE FROM {table} WHERE bot_id=?',(bot_id,))
+                c.execute('DELETE FROM hosted_bots WHERE id=?',(bot_id,))
+            self._restart_history.pop(bot_id,None); self._restart_counts.pop(bot_id,None); self._last_backup.pop(bot_id,None)
+        for path in (self.root/bot_id, self.backup_dir/bot_id):
+            shutil.rmtree(path,ignore_errors=True)
+        return bot
 
     def set_environment(self, owner_id: int, bot_id: str, name: str, value: str):
         self.get_bot(owner_id,bot_id)
@@ -274,9 +586,8 @@ class BotFleet:
         target_dir=self.backup_dir/bot_id; target_dir.mkdir(parents=True,exist_ok=True)
         target=target_dir/f'backup-{int(time.time())}.zip'
         with zipfile.ZipFile(target,'w',zipfile.ZIP_DEFLATED) as z:
-            for p in folder.iterdir():
-                if p.is_file() and p.name not in {'bot.log','.token'} and not p.name.endswith('.uploading'):
-                    z.write(p,arcname=p.name)
+            for rel in self.files(owner_id,bot_id):
+                z.write(folder/rel,arcname=rel)
             z.writestr('MANIFEST.json',json.dumps({'bot_id':bot_id,'created_at':time.time(),'files':self.files(owner_id,bot_id)},indent=2))
         with self._conn() as c: c.execute('INSERT INTO bot_backups(bot_id,path,size,created_at) VALUES(?,?,?,?)',(bot_id,str(target),target.stat().st_size,time.time()))
         rows=[]
@@ -339,21 +650,39 @@ class BotFleet:
         token = self._token(bot_id)
         customer_env = self._environment(bot_id)
         env.update({'TELEGRAM_BOT_TOKEN': token, 'BOT_TOKEN': token, 'PYTHONUNBUFFERED': '1'})
-        env.update(customer_env)
+        db_slot = self._bot_row(bot_id).get('db_slot')
+        if db_slot and self.extra_env:
+            try: env.update({k: str(v) for k, v in (self.extra_env(bot_id, db_slot) or {}).items()})
+            except Exception: pass
+        env.update(customer_env)     # the customer's own variables win
         runtime = 'python' if script.suffix.lower() == '.py' else 'node'
+        rel_script = script.relative_to(folder).as_posix()
+        req_file = folder / 'requirements.txt'
+        if not req_file.is_file() and (script.parent / 'requirements.txt').is_file():
+            req_file = script.parent / 'requirements.txt'
+        req_rel = req_file.relative_to(folder).as_posix()
+        pkg_dir_rel = (script.parent.relative_to(folder) / 'package.json').as_posix()
+        if not (folder / pkg_dir_rel).is_file(): pkg_dir_rel = 'package.json'
+        node_dir_rel = str(Path(pkg_dir_rel).parent)
+        # Installs Node packages when package.json is new or changed, then runs the script. "$0" = script path.
+        node_sh = ('cd "$1" && if [ -f package.json ] && { [ ! -f node_modules/.installed ] || [ package.json -nt node_modules/.installed ]; }; '
+                   'then npm install --omit=dev --no-audit --no-fund && mkdir -p node_modules && touch node_modules/.installed; fi; cd "$2" && exec node "$0"')
 
         if mode == 'docker':
-            image = os.getenv('BOT_DOCKER_IMAGE', 'python:3.12-slim' if runtime == 'python' else 'node:22-slim')
+            image = (os.getenv('BOT_DOCKER_IMAGE_PYTHON') or os.getenv('BOT_DOCKER_IMAGE') or 'python:3.12-slim') if runtime == 'python' \
+                else (os.getenv('BOT_DOCKER_IMAGE_NODE') or 'node:22-slim')
             if runtime == 'python':
                 # Install requirements inside the isolated container, not on the host.
                 bootstrap = ("import os,runpy,subprocess,sys; "
                     "req='/app/requirements.txt'; target='/tmp/customer-packages'; "
                     "os.makedirs(target,exist_ok=True); "
                     "subprocess.check_call([sys.executable,'-m','pip','install','--disable-pip-version-check','--no-cache-dir','--no-warn-script-location','--target',target,'-r',req]) if os.path.isfile(req) else None; "
-                    "sys.path.insert(0,target); sys.argv=['/app/" + script.name + "']; runpy.run_path('/app/" + script.name + "',run_name='__main__')")
+                    "sys.path.insert(0,target); sys.path.insert(0,os.path.dirname(" + repr('/app/' + rel_script) + ")); sys.argv=[" + repr('/app/' + rel_script) + "]; runpy.run_path(" + repr('/app/' + rel_script) + ",run_name='__main__')")
+                bootstrap = bootstrap.replace("req='/app/requirements.txt'", "req=" + repr('/app/' + req_rel))
                 inner = ['python', '-u', '-c', bootstrap]
             else:
-                inner = ['node', f'/app/{script.name}']
+                env['npm_config_cache'] = '/tmp/.npm'
+                inner = ['sh', '-c', node_sh, f'/app/{rel_script}', f'/app/{node_dir_rel}', '/app']
             env_file = self.backup_dir / bot_id / 'runtime.env'
             env_file.parent.mkdir(parents=True, exist_ok=True)
             env_file.write_text(''.join(f'{k}={v}\n' for k,v in env.items() if k not in ('PATH','LANG','LC_ALL','TMPDIR','SYSTEMROOT','WINDIR')), encoding='utf-8')
@@ -379,15 +708,16 @@ class BotFleet:
                 # per-bot folder (inside the child process, so the host never blocks) and run the script.
                 pkg_dir = str(folder / '.packages')
                 bootstrap = ("import hashlib,os,runpy,subprocess,sys; "
-                    "req=os.path.join(os.getcwd(),'requirements.txt'); target=" + repr(pkg_dir) + "; "
+                    "req=" + repr(str(req_file)) + "; target=" + repr(pkg_dir) + "; "
                     "os.makedirs(target,exist_ok=True); marker=os.path.join(target,'.req-hash'); "
                     "h=hashlib.sha256(open(req,'rb').read()).hexdigest() if os.path.isfile(req) else ''; "
                     "done=open(marker).read() if os.path.isfile(marker) else None; "
                     "(subprocess.check_call([sys.executable,'-m','pip','install','--disable-pip-version-check','--no-cache-dir','--no-warn-script-location','--target',target,'-r',req]), open(marker,'w').write(h)) if (h and h!=done) else None; "
-                    "sys.path.insert(0,target); sys.argv=[" + repr(str(script)) + "]; runpy.run_path(" + repr(str(script)) + ",run_name='__main__')")
+                    "sys.path.insert(0,target); sys.path.insert(0," + repr(str(script.parent)) + "); sys.argv=[" + repr(str(script)) + "]; runpy.run_path(" + repr(str(script)) + ",run_name='__main__')")
                 cmd = [sys.executable, '-u', '-c', bootstrap]
             else:
-                cmd = ['node', str(script)]
+                env['npm_config_cache'] = str(folder / '.packages' / 'npm-cache')
+                cmd = ['sh', '-c', node_sh, str(script), str(folder / node_dir_rel), str(folder)]
 
         log_path = folder / 'bot.log'
         if log_path.exists() and log_path.stat().st_size > 5 * 1024 * 1024:
@@ -421,10 +751,12 @@ class BotFleet:
             old = self.processes.get(bot_id)
             if old and old.poll() is None: return {'pid': old.pid, 'status': 'running'}
             folder = self._bot_dir(bot_id)
-            scripts = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in ('.py','.js')
-                       and p.name not in ('__init__.py',)]
-            if not scripts: raise FleetError('Upload a bot.py or bot.js file first.')
-            script = next((p for p in scripts if p.name in ('bot.py','bot.js')), scripts[0])
+            runtime = bot.get('runtime')
+            script = self._entry(folder, runtime)
+            if not script:
+                if runtime == 'python': raise FleetError('This is a Python bot: upload a .py file (e.g. bot.py) or a ZIP with one.')
+                if runtime == 'node': raise FleetError('This is a Node.js bot: upload a .js file (e.g. index.js) or a ZIP with one.')
+                raise FleetError('Upload a bot.py / bot.js file or a ZIP of your bot first.')
             proc = self._spawn(bot_id, folder, script)
             self._restart_counts[bot_id] = 0
             self._restart_history.pop(bot_id, None)
@@ -477,7 +809,9 @@ class BotFleet:
                             if row_owner: self.create_backup(int(row_owner['owner_id']),bot_id)
                         except Exception: self._last_backup[bot_id]=time.time()
                     rc = proc.poll()
+                    self._tot_add[bot_id] = self._tot_add.get(bot_id, 0.0) + 5
                     if rc is None:
+                        self._up_add[bot_id] = self._up_add.get(bot_id, 0.0) + 5
                         continue
                     self.processes.pop(bot_id, None)
                     log = self.logs.pop(bot_id, None)
@@ -497,6 +831,16 @@ class BotFleet:
                             c.execute("UPDATE hosted_bots SET status='crashloop' WHERE id=?", (bot_id,))
                         continue
                     to_restart.append((bot_id, min(2 ** (len(history)-1), 30)))
+            try:
+                with self._conn() as c:   # bots that gave up (crash loop) count as down time
+                    for r in c.execute("SELECT id FROM hosted_bots WHERE status='crashloop'").fetchall():
+                        self._tot_add[r['id']] = self._tot_add.get(r['id'], 0.0) + 5
+                if time.time() - self._last_flush >= 60:
+                    self._last_flush = time.time(); self._flush_uptime()
+                if time.time() - self._last_schedule_check >= 30:
+                    self._last_schedule_check = time.time(); self._run_schedules()
+            except Exception:
+                pass
             for bot_id, delay in to_restart:
                 if self._stop_event.wait(delay):
                     break
@@ -509,13 +853,89 @@ class BotFleet:
                         if not row or row['disabled']:
                             continue
                         folder = self._bot_dir(bot_id)
-                        scripts = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in ('.py','.js')]
-                        script = next((p for p in scripts if p.name in ('bot.py','bot.js')), scripts[0] if scripts else None)
+                        script = self._entry(folder, self._bot_row(bot_id).get('runtime'))
                         if script:
                             self._spawn(bot_id, folder, script)
                     except Exception:
                         with self._conn() as c:
                             c.execute("UPDATE hosted_bots SET status='crashloop' WHERE id=?", (bot_id,))
+
+    # ---------- restart, schedule, uptime, GitHub, plan summary ----------
+    def restart(self, owner_id: int, bot_id: str, admin=False):
+        self.get_bot(owner_id, bot_id, admin=admin)
+        self.stop(owner_id, bot_id, admin=admin)
+        return self.start(owner_id, bot_id, admin=admin)
+
+    def set_schedule(self, owner_id: int, bot_id: str, hour):
+        """Daily auto-restart at a local hour (0-23, see HOST_TZ_OFFSET). None turns it off."""
+        self._check_writable(owner_id, bot_id)
+        if hour is not None and not (0 <= int(hour) <= 23): raise FleetError('Hour must be 0-23.')
+        with self._conn() as c:
+            c.execute('UPDATE hosted_bots SET restart_hour=? WHERE id=?', (None if hour is None else int(hour), bot_id))
+
+    def set_github(self, owner_id: int, bot_id: str, url, branch):
+        self._check_writable(owner_id, bot_id)
+        with self._conn() as c:
+            c.execute('UPDATE hosted_bots SET github_url=?, github_branch=? WHERE id=?', (url, branch, bot_id))
+
+    def uptime_percent(self, bot_id: str):
+        """Share of hosted time the bot was alive (None until it has been tracked for a minute)."""
+        with self._conn() as c:
+            r = c.execute('SELECT up_seconds,tracked_seconds FROM hosted_bots WHERE id=?', (bot_id,)).fetchone()
+        if not r: return None
+        up = float(r['up_seconds']) + self._up_add.get(bot_id, 0.0)
+        tot = float(r['tracked_seconds']) + self._tot_add.get(bot_id, 0.0)
+        if tot < 60: return None
+        return max(0.0, min(100.0, up / tot * 100.0))
+
+    def storage_used(self, owner_id: int, bot_id: str) -> int:
+        total = 0
+        folder = self._bot_dir(bot_id)
+        for rel in self.files(owner_id, bot_id):
+            try: total += (folder / rel).stat().st_size
+            except OSError: pass
+        return total
+
+    def plan_summary(self, owner_id: int):
+        acc = self.account(owner_id)
+        return {'plan': acc.get('plan_name') or 'free', 'expires_at': acc.get('expires_at'),
+                'bots_used': len(self.list_bots(owner_id)), 'bot_limit': self.owner_limit(owner_id),
+                'ram_mb': self.max_memory_mb, 'cpu': os.getenv('BOT_CPU_QUOTA', '1.0'),
+                'storage_mb': self.storage_limit_mb}
+
+    def _flush_uptime(self):
+        if not (self._up_add or self._tot_add): return
+        up, tot = self._up_add, self._tot_add
+        self._up_add, self._tot_add = {}, {}
+        try:
+            with self._conn() as c:
+                for bid in set(up) | set(tot):
+                    c.execute('UPDATE hosted_bots SET up_seconds=up_seconds+?, tracked_seconds=tracked_seconds+? WHERE id=?',
+                              (up.get(bid, 0.0), tot.get(bid, 0.0), bid))
+        except Exception:
+            for k, v in up.items(): self._up_add[k] = self._up_add.get(k, 0.0) + v
+            for k, v in tot.items(): self._tot_add[k] = self._tot_add.get(k, 0.0) + v
+
+    def _run_schedules(self):
+        local_hour = (time.gmtime().tm_hour + self.tz_offset) % 24
+        with self._conn() as c:
+            rows = c.execute('SELECT id,owner_id,name,last_auto_restart FROM hosted_bots '
+                             'WHERE restart_hour=? AND disabled=0', (local_hour,)).fetchall()
+        for r in rows:
+            if time.time() - float(r['last_auto_restart'] or 0) < 23 * 3600: continue
+            if not self.is_running(r['id']): continue
+            try:
+                self.restart(int(r['owner_id']), r['id'])
+                ok = True
+            except Exception:
+                ok = False
+            with self._conn() as c:
+                c.execute('UPDATE hosted_bots SET last_auto_restart=? WHERE id=?', (time.time(), r['id']))
+            self.schedule_events.append({'owner_id': int(r['owner_id']), 'name': r['name'], 'ok': ok})
+
+    def pop_schedule_events(self):
+        events, self.schedule_events = self.schedule_events, []
+        return events
 
     def restore_running(self):
         with self._conn() as c:
@@ -532,6 +952,7 @@ class BotFleet:
 
     def close(self):
         self._stop_event.set()
+        self._flush_uptime()
         for bot_id, proc in list(self.processes.items()):
             try:
                 with self._conn() as c: row=c.execute('SELECT owner_id FROM hosted_bots WHERE id=?',(bot_id,)).fetchone()

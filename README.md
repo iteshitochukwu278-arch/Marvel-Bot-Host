@@ -115,3 +115,52 @@ Fleet backups run every 24 hours by default and retain 7 archives per bot. Confi
 Admins can assign a time-limited plan with `/fleetadmin plan USER_ID BOT_COUNT DAYS`; it updates the account's bot limit and expiry. `/fleetadmin limit USER_ID COUNT` changes only the limit. **Payment collection and automatic renewal are not connected**: integrate a payment provider and call the plan assignment only after verifying a signed payment webhook. Do not trust a client-side payment success redirect.
 
 Security note: uploaded customer code can still exfiltrate data or abuse network access unless the worker is isolated. Use a dedicated Docker-capable worker host, non-root execution, restricted egress, persistent volumes, and monitoring. Do not expose the Docker daemon/socket to customers. The current subprocess mode is for trusted development only.
+
+
+## Bot deletion, ZIP uploads and the file manager
+
+* **Delete a bot:** `/mybots` → Manage bot → **🗑 Delete bot** → confirm. The bot is stopped immediately, the owner
+  receives a final backup ZIP, and its files, versions, backups and settings are removed. It can no longer be started or
+  auto-restarted. To use it again, add the token back with ➕ Add bot (it starts with an empty folder).
+  Bots disabled by an admin cannot be deleted by the customer.
+* **ZIP upload:** after 📤 Upload, send a `.zip`. It is unpacked automatically; a single wrapping folder
+  (e.g. `MyBot-main/`) is removed, sub-folders are kept, clutter (`__MACOSX`, `__pycache__`, `node_modules`, `.git`) and
+  files with unsafe names or paths are skipped. Every file type is accepted, so bots with many folders
+  (`lib/`, `core/`, `handlers/`, `assets/`, data files, compiled modules) run as they are. The main file is detected (`package.json` "main", then `bot.py`, `main.py`,
+  `app.py`, `index.js`, …) and the bot is started or restarted. Limits: Telegram's 20 MB download limit,
+  `BOT_ZIP_MAX_FILES` (3000) and `BOT_ZIP_MAX_MB` unpacked (150). Node bots get `npm install` when `package.json` changes.
+* **File manager:** 📂 Files lists every file, including files in sub-folders (paged). Tap a file → **⬇️ Download**, **🔄 Replace** (the next file you send replaces it,
+  whatever it is called) or **🗑 Delete** (with confirmation). Old copies stay in the version history (`/botversions`).
+* **Download all files:** **⬇️ Download all files (ZIP)** (in Manage bot and in 📂 Files) packs every current file of the bot,
+  with its folders, into one ZIP, even while the bot is running. Installed packages, caches, logs and the bot token are
+  not included. Telegram lets bots send files up to 50 MB.
+
+## Standard bot setup: token → language → database server → files
+
+1. **Token** - `/addbot` (or ➕ Add bot): the token is checked with Telegram.
+2. **Language** - 🐍 Python or 🟢 Node.js. Only scripts of that language are used as the main file. It can be changed
+   later with 🔤 Language in Manage bot (a running bot is restarted).
+3. **Database server** - the customer picks one server from the `CUSTOMER_DB_*` pool (each button shows the engine and
+   how many bots use it; ⛔ = full by `DB_MAX_PER_SERVER` / `<ENGINE>_MAX_PER_SERVER`), or "No database". The server is
+   checked and a private database `bot_<bot id>` (own login on MySQL/PostgreSQL) is created right away; if it is offline the
+   customer picks another. The choice is final for that bot. The bot receives `DATABASE_URL`, `DB_ENGINE` and the
+   engine's variables (`MONGO_URI`/`MONGO_DB_NAME`, `MYSQL_*`, `POSTGRES_URL`/`PG*`) every time it starts; the customer's
+   own environment variables override them. If no pool is configured this step is skipped.
+4. **Files** - a file or a ZIP, as above.
+
+Bots that were added before this update are taken through steps 2-3 the next time their owner opens them.
+**⬇️ Download all** and the final backup on deletion include a database export under `_database/`.
+**Deleting a bot also deletes its database** from the server. `/dbstats` counts customers and fleet bots per server.
+In Docker mode Python bots use `BOT_DOCKER_IMAGE_PYTHON` (or `BOT_DOCKER_IMAGE`, default `python:3.12-slim`) and Node bots
+`BOT_DOCKER_IMAGE_NODE` (default `node:22-slim`).
+
+
+## Customer features (panel upgrade)
+
+* **Bot card:** 🟢 / 🟡 / 🔴 status, RAM / CPU / disk bars, uptime %, plan and expiry. Screens edit one message in place.
+* **Buttons:** ▶️ Start · 🔁 Restart · ⏹ Stop on top, then Files / Logs / Usage, Upload / GitHub, ⚙️ Settings (Language, Database, Auto-restart, Environment, Backup, Download, Delete).
+* **Live logs:** the log message updates in place for about 2 minutes.
+* **Auto-restart:** daily at a chosen hour (`HOST_TZ_OFFSET` sets the clock, hours from UTC).
+* **GitHub deploy:** public repos only; paste a link, then 🔄 Pull latest.
+* **Guides:** `/guide` (or 📘 Guide in the main menu) is a paged user guide. Admins also get `/adminguide` (or 📘 Admin Guide in the admin panel). The text lives in `guides.py`: edit it to change the guides.
+* Optional settings: `HOST_TZ_OFFSET` (default 0), `BOT_STORAGE_MB` (default 500, shown to customers, not enforced yet).

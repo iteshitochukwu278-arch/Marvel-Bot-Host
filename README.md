@@ -108,7 +108,13 @@ These use the same panel authentication and `X-Panel: 1` request guard as existi
 
 ## Fleet file management, backups, and plans
 
-From `/mybots` → Manage bot, customers can upload/replace files, browse and delete files, download a ZIP backup, inspect logs, and view process CPU/RAM usage. Replacing or deleting a file keeps a bounded version history; use `/botversions BOT_ID filename` and `/botrestore BOT_ID filename VERSION` to inspect and restore versions. Environment variables are stored encrypted and can be set with `/botenv BOT_ID KEY value`, listed by name in the bot menu, and removed with `/botenvdel BOT_ID KEY`. Values are never displayed in the UI.
+From `/mybots` → Manage bot, customers can upload/replace files, browse and delete files, download a ZIP backup, inspect logs, and view process CPU/RAM usage. Replacing or deleting a file keeps a bounded version history; use `/botversions BOT_ID filename` and `/botrestore BOT_ID filename VERSION` to inspect and restore versions. Environment variables are stored encrypted and can be set with `/botenv BOT_ID KEY value`, listed by name in the bot menu, and removed with `/botenvdel BOT_ID KEY`. In **🔑 Environment** the owner can **⬇️ Download .env** (a file with the values, removed from the chat after 3 minutes) and **✏️ Edit** it: paste `KEY=value` lines or send the file back. The whole list is replaced, the message is deleted, and the bot restarts if it is running.
+
+Editing files: **✏️ Edit / Replace** on any file accepts pasted text or a sent file; the message is deleted after it is saved and the old copy stays in the version history.
+
+Checklist: every bot card shows a standard setup checklist (✅ done · ❌ required and missing · ⚪ optional). **▶️ Start** is blocked until language and main file are ✅, and tells the owner what is missing.
+
+Stopping: **⏹ Stop** force-kills the container (Docker) or the whole process group (subprocess), including bots left over from before a host restart.
 
 Fleet backups run every 24 hours by default and retain 7 archives per bot. Configure `BOT_BACKUP_INTERVAL_SECONDS` (minimum 3600) and `BOT_BACKUP_RETENTION`. Fleet files and ZIP backups live below `upload_bots/0/fleet` and are included in MongoDB file synchronization. Runtime `runtime.env` files are explicitly excluded from cloud persistence because they contain plaintext bot tokens; they are regenerated on each start. Verify a restore/redeploy in staging before relying on backups. Crash-looping bots notify their owner after the bounded restart policy gives up.
 

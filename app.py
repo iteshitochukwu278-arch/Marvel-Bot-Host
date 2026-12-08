@@ -18,7 +18,7 @@ import signal
 from datetime import datetime, timedelta
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command, CommandObject
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile, BufferedInputFile
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiohttp import web
 import aiohttp
@@ -1275,6 +1275,33 @@ def _add_bot_text():
 def _add_bot_kb():
     return _kb([[InlineKeyboardButton(text="❌ Cancel", callback_data="fcancel")]])
 
+def _checklist(uid, bid):
+    """Standard pre-start checklist. Returns (ready, lines). ✅ done · ❌ required and missing · ⚪ optional."""
+    b = fleet.get_bot(uid, bid)
+    runtime = b.get('runtime')
+    files = fleet.files(uid, bid)
+    main = fleet.main_file(uid, bid)
+    deps_name = 'package.json' if runtime == 'node' else 'requirements.txt'
+    has_deps = any(f.replace('\\', '/').split('/')[-1] == deps_name for f in files)
+    env_count = len(fleet.environment_names(uid, bid))
+    db_chosen = bool(b.get('db_slot'))
+    rows = [
+        (bool(runtime), True, "Language", RUNTIME_LABELS.get(runtime, "not chosen") if runtime else "choose in ⚙️ Settings → 🔤 Language"),
+        (bool(main), True, "Main file", html.escape(main) if main else "upload bot.py / index.js or a ZIP"),
+        (has_deps, False, "Dependencies", deps_name if has_deps else f"add {deps_name} if your bot needs packages"),
+        (db_chosen, False, "Database", "ready" if db_chosen else "optional · choose in 🗄️ My Database"),
+        (env_count > 0, False, "Variables", f"{env_count} set" if env_count else "optional · 🔑 Environment"),
+    ]
+    lines = []
+    ready = True
+    for ok, required, label, detail in rows:
+        if ok: mark = "✅"
+        elif required:
+            mark = "❌"; ready = False
+        else: mark = "⚪"
+        lines.append(f"{mark} <b>{label}</b> · {detail}")
+    return ready, lines
+
 async def _bot_card(uid, bid):
     """The dashboard card of one bot: text and its grouped buttons."""
     b = fleet.get_bot(uid, bid)
@@ -1301,6 +1328,7 @@ async def _bot_card(uid, bid):
             f"📂 {len(files)} file(s)" + ("" if files else " · tap 📤 Upload") + "\n"
             f"⏰ Auto-restart: {_sched_text(b)}\n"
             f"🐙 GitHub: {gh}\n\n"
+            f"📋 <b>Checklist</b>\n" + "\n".join(_checklist(uid, bid)[1]) + "\n\n"
             f"{_plan_line(plan)}" + FOOTER)
     rows = [[InlineKeyboardButton(text="▶️ Start", callback_data=f"fleet_start:{bid}"),
              InlineKeyboardButton(text="🔁 Restart", callback_data=f"fleet_restart:{bid}"),
@@ -1612,7 +1640,7 @@ async def _show_fleet_file_menu(callback: types.CallbackQuery, bid: str, name: s
     except (FleetError, OSError) as e: await callback.answer(_friendly(e), show_alert=True); return
     key = fleet.file_key(name)
     rows = [[InlineKeyboardButton(text="⬇️ Download", callback_data=f"fdo:{bid}:{key}")],
-            [InlineKeyboardButton(text="🔄 Replace", callback_data=f"frp:{bid}:{key}"),
+            [InlineKeyboardButton(text="✏️ Edit / Replace", callback_data=f"frp:{bid}:{key}"),
              InlineKeyboardButton(text="🗑 Delete", callback_data=f"fdl:{bid}:{key}")],
             [InlineKeyboardButton(text="🔙 Back", callback_data=f"fleet_files:{bid}")]]
     await _show(callback.message, _hdr("📄", "FILE") + f"<code>{html.escape(name)}</code>\nSize: {size/1024:.1f} KB\n\nWhat do you want to do with this file?" + FOOTER,
@@ -1688,8 +1716,9 @@ async def fleet_file_replace_callback(callback: types.CallbackQuery):
     uid = callback.from_user.id
     pending_fleet_upload.pop(uid, None)
     pending_fleet_replace[uid] = (bid, name)
-    await _show(callback.message, f"🔄 Send the new file now. It will replace <code>{html.escape(name)}</code> "
-                                  f"(whatever the new file is called). The old copy is kept as a version.\nSend /cancel to stop.",
+    await _show(callback.message, f"✏️ <b>Edit or replace</b> <code>{html.escape(name)}</code>\n\n"
+                                  f"• Paste the new content as a message, <b>or</b>\n• Send a file (it replaces this one, whatever it is called).\n\n"
+                                  f"Your message is deleted once it is saved, and the old copy stays in the version history.\nSend /cancel to stop.",
                                   parse_mode="HTML")
     await callback.answer()
 
@@ -1787,10 +1816,82 @@ async def fleet_env_callback(callback: types.CallbackQuery):
     bid=callback.data.split(":",1)[1]
     try: names=fleet.environment_names(callback.from_user.id,bid)
     except FleetError as e: await callback.answer(_friendly(e),show_alert=True); return
-    await _show(callback.message, _hdr("🔑","ENVIRONMENT") + "Names: "+(", ".join("<code>"+html.escape(n)+"</code>" for n in names) or "none yet")+
-        "\n\nSet: <code>/botenv "+bid+" KEY value</code>\nRemove: <code>/botenvdel "+bid+" KEY</code>\n\nValues are encrypted and never shown again."+FOOTER,
-        _kb([[InlineKeyboardButton(text="🔙 Back",callback_data=f"fleet_settings:{bid}")]],bid))
+    await _show(callback.message, _hdr("🔑","ENVIRONMENT") + "Variables: "+(", ".join("<code>"+html.escape(n)+"</code>" for n in names) or "none yet")+
+        "\n\n✏️ <b>Edit</b> sends the whole list back as <code>KEY=value</code> lines (or your .env file). "
+        "Lines you leave out are removed.\n⬇️ <b>Download</b> gives you a .env file to copy and edit.\n\n"
+        "Only you and the admins can see these values. Messages with values are deleted after a short while."+FOOTER,
+        _kb([[InlineKeyboardButton(text="✏️ Edit", callback_data=f"fenv_edit:{bid}"),
+              InlineKeyboardButton(text="⬇️ Download .env", callback_data=f"fenv_get:{bid}")],
+             [InlineKeyboardButton(text="🔙 Back",callback_data=f"fleet_settings:{bid}")]],bid))
     await callback.answer()
+
+async def _delete_later(message, seconds):
+    await asyncio.sleep(seconds)
+    try: await message.delete()
+    except Exception: pass
+
+@dp.callback_query(F.data.startswith("fenv_edit:"))
+async def fleet_env_edit_callback(callback: types.CallbackQuery):
+    bid=callback.data.split(":",1)[1]; uid=callback.from_user.id
+    try: fleet.get_bot(uid,bid)
+    except FleetError as e: await callback.answer(_friendly(e),show_alert=True); return
+    pending_fleet_upload.pop(uid,None); pending_fleet_replace.pop(uid,None); pending_fleet_github.pop(uid,None)
+    pending_fleet_env[uid]=bid
+    await _show(callback.message, _hdr("✏️","EDIT ENVIRONMENT") +
+        "Send your variables now, one per line as <code>KEY=value</code>, or send your <code>.env</code> file.\n\n"
+        "This replaces the whole list. Lines you leave out are removed. Your message is deleted once it is read.\n"
+        "Send /cancel to stop." + FOOTER,
+        _kb([[InlineKeyboardButton(text="🔙 Back",callback_data=f"fleet_env:{bid}")]],bid))
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("fenv_get:"))
+async def fleet_env_get_callback(callback: types.CallbackQuery):
+    bid=callback.data.split(":",1)[1]; uid=callback.from_user.id
+    try: text=await asyncio.to_thread(fleet.export_environment,uid,bid)
+    except FleetError as e: await callback.answer(_friendly(e),show_alert=True); return
+    await callback.answer("Sending…")
+    msg=await callback.message.answer_document(BufferedInputFile(text.encode('utf-8'), filename='.env'),
+        caption="🔑 Your bot's environment. Edit it, then tap ✏️ Edit and send it back. This message is deleted in 3 minutes.")
+    asyncio.create_task(_delete_later(msg, 180))
+
+async def _save_env_text(message, uid, text):
+    """Replace the whole environment with text (KEY=value lines). The sender's message is always deleted."""
+    bid=pending_fleet_env.pop(uid)
+    try:
+        result=await asyncio.to_thread(fleet.replace_environment,uid,bid,text)
+        await _persist_now(0)
+        status=" The bot was restarted with the new values." if fleet.is_running(bid) else ""
+        removed=f", {result['removed']} removed" if result['removed'] else ""
+        await message.answer(f"✅ <b>Environment saved</b>: {result['saved']} variable(s){removed}.{status}"+FOOTER,
+                             reply_markup=_fleet_kb(bid), parse_mode="HTML")
+    except FleetError as e:
+        await message.answer(_friendly_html(e)+"\n\nYour message was deleted for safety. Tap ✏️ Edit and send it again.",
+                             reply_markup=_fleet_kb(bid), parse_mode="HTML")
+    finally:
+        try: await message.delete()
+        except Exception: pass
+
+async def _save_replaced_file(message, uid, bid, target, data):
+    """Replace a bot file with new content (from pasted text or a sent file)."""
+    await asyncio.to_thread(fleet.save_file, uid, bid, target, data, restart=False)
+    status = await _fleet_apply(uid, bid) if fleet.is_running(bid) else "Tap ▶️ Start in Manage bot when ready."
+    await _persist_now(0)
+    await message.answer(f"✅ Saved <code>{html.escape(target)}</code> ({len(data)/1024:.1f} KB). The old copy is in the version history.\n{status}" + FOOTER,
+                         reply_markup=_fleet_kb(bid), parse_mode="HTML")
+
+async def _handle_fleet_text_replace(message):
+    uid=message.from_user.id
+    bid, target = pending_fleet_replace.pop(uid)
+    data=(message.text or '').encode('utf-8')
+    try:
+        await _save_replaced_file(message, uid, bid, target, data)
+        try: await message.delete()
+        except Exception: pass
+    except FleetError as e:
+        await message.answer(_friendly_html(e), parse_mode="HTML")
+    except Exception as e:
+        logger.error(f"fleet text edit failed: {e}", exc_info=True)
+        await message.answer(_oops("The edit didn't go through.","Paste the content once more, or send it as a file."), parse_mode="HTML")
 
 @dp.callback_query(F.data.startswith("fleet_usage:"))
 async def fleet_usage_callback(callback: types.CallbackQuery):
@@ -1850,7 +1951,7 @@ async def cmd_newbot(message: types.Message):
 @dp.message(Command("cancel"))
 async def cmd_cancel(message: types.Message):
     uid = message.from_user.id
-    pending_fleet_token.pop(uid, None); pending_fleet_upload.pop(uid, None); pending_fleet_replace.pop(uid, None); pending_fleet_github.pop(uid, None); pending_names.pop(uid, None)
+    pending_fleet_token.pop(uid, None); pending_fleet_upload.pop(uid, None); pending_fleet_replace.pop(uid, None); pending_fleet_github.pop(uid, None); pending_names.pop(uid, None); pending_fleet_env.pop(uid, None)
     await message.answer("Cancelled. Use /start for the menu.")
 
 async def _pick_bot(callback, action, verb):
@@ -1894,10 +1995,19 @@ async def _ask_fleet_upload(callback: types.CallbackQuery, bid: str):
 
 @dp.callback_query(F.data.startswith("fleet_start:"))
 async def fleet_start_callback(callback: types.CallbackQuery):
-    try: result=await asyncio.to_thread(fleet.start,callback.from_user.id,callback.data.split(":",1)[1])
+    uid=callback.from_user.id; bid=callback.data.split(":",1)[1]
+    try: ready, lines = _checklist(uid, bid)
     except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
-    await callback.answer("▶️ Bot started")
-    await _refresh_card(callback, callback.data.split(":",1)[1])
+    if not ready:
+        await callback.answer("Not ready yet. Finish the ❌ items first.", show_alert=True)
+        await _show(callback.message, _hdr("📋","BEFORE YOU START") + "\n".join(lines) +
+                    "\n\nFinish the ❌ items, then tap ▶️ Start again." + FOOTER,
+                    _kb([[InlineKeyboardButton(text="🔙 Back to bot", callback_data=f"fleet_manage:{bid}")]], bid))
+        return
+    try: result=await asyncio.to_thread(fleet.start,uid,bid)
+    except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    await callback.answer(f"🟢 Started · PID {result['pid']} · {datetime.now().strftime('%H:%M')}")
+    await _refresh_card(callback, bid)
 
 @dp.callback_query(F.data.startswith("fleet_stop:"))
 async def fleet_stop_callback(callback: types.CallbackQuery):
@@ -2088,6 +2198,12 @@ async def fleet_pull_callback(callback: types.CallbackQuery):
 async def handle_file_name_text(message: types.Message):
     """Customer types a file name (e.g. .env); the NEXT file they send is saved under that name."""
     user_id = message.from_user.id
+    if user_id in pending_fleet_env:
+        await _save_env_text(message, user_id, message.text or '')
+        return
+    if user_id in pending_fleet_replace:
+        await _handle_fleet_text_replace(message)
+        return
     if user_id in pending_fleet_token:
         token = (message.text or '').strip()
         try:
@@ -2247,6 +2363,20 @@ async def handle_document(message: types.Message):
         return
     
     document = message.document
+    if user_id in pending_fleet_env:
+        try:
+            raw = await _download_document(document)
+            text = raw.decode('utf-8')
+        except Exception:
+            text = None
+        if text is None:
+            pending_fleet_env.pop(user_id, None)
+            await message.answer(_friendly_html(FleetError("That file is not plain text.")), parse_mode="HTML")
+        else:
+            await _save_env_text(message, user_id, text)
+        try: await message.delete()
+        except Exception: pass
+        return
     if user_id in pending_fleet_replace or user_id in pending_fleet_upload:
         await _handle_fleet_document(message, document)
         return
@@ -3814,10 +3944,7 @@ def _stop_script(key):
         lf = info.get('log_file')
         if lf and not lf.closed:
             lf.close()
-        parent = psutil.Process(info['process'].pid)
-        for ch in parent.children(recursive=True):
-            ch.terminate()
-        parent.terminate()
+        _terminate_tree(info['process'].pid)
     except Exception:
         pass
     bot_scripts.pop(key, None)

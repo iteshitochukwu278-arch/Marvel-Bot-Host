@@ -10,6 +10,7 @@ import asyncio, base64, hashlib, io, json, os, re, sqlite3, subprocess, sys, tim
 from pathlib import Path
 from typing import Optional
 import aiohttp
+import psutil
 from cryptography.fernet import Fernet
 
 BOT_ID_RE = re.compile(r"^[a-f0-9]{12}$")
@@ -23,6 +24,8 @@ ZIP_JUNK_DIRS = HIDDEN_DIRS | {'__MACOSX', '.idea', '.vscode'}
 ZIP_JUNK_FILES = {'.DS_Store', 'Thumbs.db', 'desktop.ini'}
 ZIP_MAX_FILES = max(1, int(os.getenv('BOT_ZIP_MAX_FILES', '3000')))
 ZIP_MAX_TOTAL_BYTES = max(1, int(os.getenv('BOT_ZIP_MAX_MB', '150'))) * 1024 * 1024
+RESERVED_ENV = {'PATH','PYTHONPATH','LD_PRELOAD','LD_LIBRARY_PATH','BOT_TOKEN','TELEGRAM_BOT_TOKEN'}
+ENV_NAME_RE = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
 SEND_MAX_BYTES = 50 * 1024 * 1024   # Telegram's limit for files a bot sends
 FILE_MAX_BYTES = 25 * 1024 * 1024
 # Main-file names, in order of preference, when a bot has several scripts.
@@ -556,7 +559,7 @@ class BotFleet:
 
     def set_environment(self, owner_id: int, bot_id: str, name: str, value: str):
         self.get_bot(owner_id,bot_id)
-        if not re.fullmatch(r'[A-Z][A-Z0-9_]{0,63}',name) or name in {'PATH','PYTHONPATH','LD_PRELOAD','LD_LIBRARY_PATH','BOT_TOKEN','TELEGRAM_BOT_TOKEN'}:
+        if not ENV_NAME_RE.fullmatch(name) or name in RESERVED_ENV:
             raise FleetError('Invalid or reserved environment variable name.')
         if len(value)>8192: raise FleetError('Environment value is too long (8 KB max).')
         if '\n' in value or '\r' in value: raise FleetError('Environment values cannot contain newline characters.')
@@ -575,6 +578,46 @@ class BotFleet:
         self.get_bot(owner_id,bot_id)
         with self._conn() as c: c.execute('DELETE FROM bot_environment WHERE bot_id=? AND name=?',(bot_id,name))
         self._restart_if_running(owner_id,bot_id)
+
+    def export_environment(self, owner_id: int, bot_id: str) -> str:
+        """The customer's variables as .env text, so they can copy, edit and send it back."""
+        self.get_bot(owner_id, bot_id)
+        values = self._environment(bot_id)
+        lines = ["# Environment for your bot.",
+                 "# Edit the values, save, and send this file back to the bot.",
+                 "# Lines starting with # are ignored. Delete a line to remove that variable.", ""]
+        lines += [f"{k}={values[k]}" for k in sorted(values)]
+        return "\n".join(lines) + "\n"
+
+    def replace_environment(self, owner_id: int, bot_id: str, text: str) -> dict:
+        """Replace ALL customer variables with the KEY=value lines in text (validated before anything is saved)."""
+        self.get_bot(owner_id, bot_id)
+        if len(text.encode('utf-8')) > 64 * 1024: raise FleetError('That file is too large (64 KB max).')
+        new: dict[str, str] = {}
+        for number, raw in enumerate(text.splitlines(), 1):
+            line = raw.strip()
+            if not line or line.startswith('#'): continue
+            if line.startswith('export '): line = line[7:].lstrip()
+            if '=' not in line: raise FleetError(f'Line {number} has no "=". Use KEY=value.')
+            key, value = (part.strip() for part in line.split('=', 1))
+            if not ENV_NAME_RE.fullmatch(key):
+                raise FleetError(f'Line {number}: "{key}" is not a valid name. Use capitals, digits and _ (e.g. BOT_MODE).')
+            if key in RESERVED_ENV: raise FleetError(f'Line {number}: {key} is reserved by the host.')
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'': value = value[1:-1]
+            if len(value) > 8192: raise FleetError(f'Line {number}: value is too long (8 KB max).')
+            if '\r' in value: raise FleetError(f'Line {number}: values cannot contain line breaks.')
+            new[key] = value
+        old = set(self.environment_names(owner_id, bot_id))
+        now = time.time()
+        with self._conn() as c:
+            for key in old - set(new):
+                c.execute('DELETE FROM bot_environment WHERE bot_id=? AND name=?', (bot_id, key))
+            for key, value in new.items():
+                c.execute('INSERT INTO bot_environment(bot_id,name,value_enc,updated_at) VALUES(?,?,?,?) '
+                          'ON CONFLICT(bot_id,name) DO UPDATE SET value_enc=excluded.value_enc,updated_at=excluded.updated_at',
+                          (bot_id, key, self.fernet.encrypt(value.encode()).decode(), now))
+        self._restart_if_running(owner_id, bot_id)
+        return {'saved': len(new), 'removed': len(old - set(new))}
 
     def _environment(self, bot_id: str):
         with self._conn() as c: rows=c.execute('SELECT name,value_enc FROM bot_environment WHERE bot_id=?',(bot_id,)).fetchall()
@@ -730,8 +773,11 @@ class BotFleet:
                   'start_new_session': (os.name != 'nt')}
         if os.name != 'nt' and mode == 'subprocess':
             kwargs['preexec_fn'] = self._resource_limits(runtime)
+        if mode == 'subprocess': self._kill_pidfile(bot_id)   # never leave an old copy running beside the new one
         try:
             proc = subprocess.Popen(cmd, **kwargs)
+            if mode == 'subprocess':
+                self._pid_file(bot_id).write_text(str(proc.pid), encoding='utf-8')
         except Exception:
             log.close()
             raise
@@ -762,23 +808,54 @@ class BotFleet:
             self._restart_history.pop(bot_id, None)
             return {'pid': proc.pid, 'status': 'running'}
 
+    def _pid_file(self, bot_id: str) -> Path:
+        return self.backup_dir / bot_id / 'bot.pid'
+
+    def _docker_stop(self, bot_id: str):
+        """Stop the container by name. Runs even when the 'docker run' wrapper has already exited."""
+        env = {k: os.environ[k] for k in ('PATH','HOME','DOCKER_HOST','DOCKER_CONTEXT','DOCKER_CERT_PATH','DOCKER_TLS_VERIFY','SYSTEMROOT') if k in os.environ}
+        for args in (['docker', 'stop', '--time', '5', f'hostbot-{bot_id}'], ['docker', 'rm', '-f', f'hostbot-{bot_id}']):
+            try:
+                subprocess.run(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
+            except Exception:
+                pass
+
+    def _kill_pidfile(self, bot_id: str):
+        """Stop the process group recorded for this bot, if it is still alive (checked by its folder, so a reused PID is never touched)."""
+        pid_file = self._pid_file(bot_id)
+        try:
+            pid = int(pid_file.read_text(encoding='utf-8').strip())
+        except (OSError, ValueError):
+            return
+        folder = str(self._bot_dir(bot_id))
+        try:
+            proc = psutil.Process(pid)
+            cmd = ' '.join(proc.cmdline())
+            if folder in cmd or proc.cwd() == folder:
+                victims = proc.children(recursive=True) + [proc]
+                for v in victims:
+                    try: v.terminate()
+                    except psutil.Error: pass
+                _, alive = psutil.wait_procs(victims, timeout=5)
+                for v in alive:
+                    try: v.kill()
+                    except psutil.Error: pass
+        except (psutil.Error, OSError):
+            pass
+        try: pid_file.unlink()
+        except OSError: pass
+
     def stop(self, owner_id: int, bot_id: str, admin=False):
         self.get_bot(owner_id, bot_id, admin=admin)
         with self._lock:
+            mode = os.getenv('BOT_EXECUTION_MODE', 'docker').strip().lower()
             p = self.processes.get(bot_id)
+            if mode == 'docker':
+                self._docker_stop(bot_id)
             if p and p.poll() is None:
-                if os.getenv('BOT_EXECUTION_MODE', 'docker').strip().lower() == 'docker':
-                    try:
-                        subprocess.run(['docker', 'stop', '--time', '5', f'hostbot-{bot_id}'],
-                                      env={k: os.environ[k] for k in os.environ if k in ('PATH','HOME','DOCKER_HOST','DOCKER_CONTEXT','DOCKER_CERT_PATH','DOCKER_TLS_VERIFY','SYSTEMROOT')},
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
-                    except Exception:
-                        pass
                 try:
-                    if os.name != 'nt':
-                        os.killpg(p.pid, signal.SIGTERM)
-                    else:
-                        p.terminate()
+                    if os.name != 'nt': os.killpg(p.pid, signal.SIGTERM)
+                    else: p.terminate()
                     p.wait(timeout=8)
                 except subprocess.TimeoutExpired:
                     try:
@@ -787,8 +864,9 @@ class BotFleet:
                     except Exception: pass
                     try: p.wait(timeout=3)
                     except Exception: pass
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     pass
+            self._kill_pidfile(bot_id)          # covers bots started before a host restart
             self.processes.pop(bot_id, None)
             log = self.logs.pop(bot_id, None)
             if log:
@@ -951,13 +1029,24 @@ class BotFleet:
         return restored
 
     def close(self):
+        """Host shutdown (e.g. a Render redeploy): stop the processes but KEEP each bot marked 'running',
+        so restore_running() starts them again when the host comes back."""
         self._stop_event.set()
         self._flush_uptime()
+        mode = os.getenv('BOT_EXECUTION_MODE', 'docker').strip().lower()
         for bot_id, proc in list(self.processes.items()):
             try:
-                with self._conn() as c: row=c.execute('SELECT owner_id FROM hosted_bots WHERE id=?',(bot_id,)).fetchone()
-                if row: self.stop(int(row['owner_id']), bot_id, admin=True)
+                if mode == 'docker': self._docker_stop(bot_id)
+                if proc.poll() is None:
+                    if os.name != 'nt': os.killpg(proc.pid, signal.SIGTERM)
+                    else: proc.terminate()
+                    try: proc.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        if os.name != 'nt': os.killpg(proc.pid, signal.SIGKILL)
+                        else: proc.kill()
+                self._kill_pidfile(bot_id)
             except Exception: pass
+        self.processes.clear()
 
     def set_disabled(self, bot_id: str, disabled: bool):
         with self._conn() as c: c.execute('UPDATE hosted_bots SET disabled=? WHERE id=?', (int(disabled), bot_id))

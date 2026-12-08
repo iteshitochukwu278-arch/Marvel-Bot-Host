@@ -114,6 +114,14 @@ Editing files: **✏️ Edit / Replace** on any file accepts pasted text or a se
 
 Checklist: every bot card shows a standard setup checklist (✅ done · ❌ required and missing · ⚪ optional). **▶️ Start** is blocked until language and main file are ✅, and tells the owner what is missing.
 
+Staying online: a bot stays online until its owner or an admin stops it. Crashes, redeploys and failed restores do not turn it off. After a redeploy the host starts each wanted bot again and retries any that fail to start (every minute, up to 20 tries). Bots are saved to MongoDB (`MONGO_URI`); without it, nothing survives a redeploy.
+
+Uploading a file that already exists: the new copy is saved under the next free name (`boot.py` → `boot2.py` → `boot3.py`), and the bot tells you which file it was copied from. Phone copies named like `boot (1).py` are treated the same way. Use **✏️ Edit / Replace** to overwrite a file on purpose. `boot.py` is recognised as a main file.
+
+Guided screens: every customer menu button and old command (/help, /term, /backup, /mydb, /search, Statistics, Old Files, Terminal, Bot Speed) opens a guided screen with numbered steps and buttons. The old dashboard and old file list are no longer shown to customers. The 🧭 *What do you want to do?* screen asks what the customer wants, then shows the steps.
+
+Health scores (admins): 0 to 100. Each bot: uptime 40 · stability 30 (−10 per crash in the last 5 minutes) · status 20 · setup 10. Website: cloud save 25 · CPU, memory and disk headroom 25 each. Shown in the Telegram admin home (🛠 Admin home, 🩺 Health) and on the web dashboard overview.
+
 Stopping: **⏹ Stop** force-kills the container (Docker) or the whole process group (subprocess), including bots left over from before a host restart.
 
 Fleet backups run every 24 hours by default and retain 7 archives per bot. Configure `BOT_BACKUP_INTERVAL_SECONDS` (minimum 3600) and `BOT_BACKUP_RETENTION`. Fleet files and ZIP backups live below `upload_bots/0/fleet` and are included in MongoDB file synchronization. Runtime `runtime.env` files are explicitly excluded from cloud persistence because they contain plaintext bot tokens; they are regenerated on each start. Verify a restore/redeploy in staging before relying on backups. Crash-looping bots notify their owner after the bounded restart policy gives up.
@@ -170,3 +178,21 @@ In Docker mode Python bots use `BOT_DOCKER_IMAGE_PYTHON` (or `BOT_DOCKER_IMAGE`,
 * **GitHub deploy:** public repos only; paste a link, then 🔄 Pull latest.
 * **Guides:** `/guide` (or 📘 Guide in the main menu) is a paged user guide. Admins also get `/adminguide` (or 📘 Admin Guide in the admin panel). The text lives in `guides.py`: edit it to change the guides.
 * Optional settings: `HOST_TZ_OFFSET` (default 0), `BOT_STORAGE_MB` (default 500, shown to customers, not enforced yet).
+
+## Web panel (Telegram Mini App)
+
+Customers and admins open the panel from the bot's **🖥 Open panel** button. It is served at `/app` by the same web server.
+
+Environment variables to add in Render:
+
+- `WEBAPP_URL`: the public address of the panel, for example `https://hosting-bot.onrender.com/app`. The button appears only when this is set.
+- `ADMIN_PANEL_PASSWORD` (optional): lets an admin sign in from a normal browser. Leave it empty to allow only Telegram.
+
+Who can open what:
+
+- **Customers** see and manage only their own bots: status, health, checklist, Start, Restart, Stop, and logs.
+- **Admins** (the Telegram IDs listed as admins in the bot) also see the admin view: website health, every bot's health, users, and banned users.
+- Telegram login data is checked with the bot token on every request, so it cannot be faked. Old login data expires after 24 hours.
+- The browser password sign-in is limited to 5 wrong tries per 10 minutes per address. Its session lasts 12 hours.
+- The old web dashboard at `/admin` now redirects to `/app`.
+

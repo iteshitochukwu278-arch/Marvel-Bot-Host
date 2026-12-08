@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Marvel Bot Host</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{
+  --bg:var(--tg-theme-bg-color,#0f1420);
+  --card:var(--tg-theme-secondary-bg-color,#182131);
+  --text:var(--tg-theme-text-color,#e8edf5);
+  --hint:var(--tg-theme-hint-color,#8a96a8);
+  --btn:var(--tg-theme-button-color,#2f7cf6);
+  --btn-text:var(--tg-theme-button-text-color,#ffffff);
+  --ok:#2fb35b; --warn:#d9a23a; --bad:#e5534b; --line:rgba(255,255,255,.08);
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+body{padding:14px 14px 90px;min-height:100vh}
+header{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
+h1{font-size:19px;margin:0}
+.sub{color:var(--hint);font-size:13px}
+nav{display:flex;gap:6px;margin:10px 0 14px;position:sticky;top:0;background:var(--bg);padding:6px 0;z-index:5}
+nav button{flex:1;border:0;border-radius:10px;padding:10px;background:var(--card);color:var(--hint);font-weight:600}
+nav button.on{background:var(--btn);color:var(--btn-text)}
+.card{background:var(--card);border-radius:14px;padding:14px;margin-bottom:12px;border:1px solid var(--line)}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.name{font-weight:700;font-size:16px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.badge{font-size:12px;border-radius:999px;padding:3px 9px;background:var(--line);white-space:nowrap}
+.badge.run{background:rgba(47,179,91,.18);color:var(--ok)}
+.badge.stop{background:rgba(229,83,75,.16);color:var(--bad)}
+.badge.warn{background:rgba(217,162,58,.18);color:var(--warn)}
+.score{font-size:22px;font-weight:800}
+.bar{height:8px;border-radius:99px;background:var(--line);overflow:hidden;margin:6px 0 2px}
+.bar>i{display:block;height:100%;border-radius:99px;background:var(--ok)}
+.check{margin:10px 0 4px;font-size:13px}
+.check div{display:flex;justify-content:space-between;gap:10px;padding:3px 0}
+.check span:last-child{color:var(--hint);text-align:right}
+.btns{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:10px}
+.btns button,.wide{border:0;border-radius:10px;padding:11px 6px;background:var(--line);color:var(--text);font-weight:600}
+.btns button.primary,.wide.primary{background:var(--btn);color:var(--btn-text)}
+button:disabled{opacity:.45}
+.logs-btn{margin-top:8px;width:100%}
+input{width:100%;border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--card);color:var(--text);font-size:16px}
+.stack>*{margin-bottom:10px}
+pre{white-space:pre-wrap;word-break:break-word;background:#0b0f18;color:#cfe3ff;border-radius:10px;padding:10px;font-size:12px;max-height:60vh;overflow:auto;margin:0}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.big{font-size:44px;font-weight:800;line-height:1}
+.table{width:100%;border-collapse:collapse;font-size:13px}
+.table td,.table th{padding:8px 4px;border-bottom:1px solid var(--line);text-align:left}
+.table th{color:var(--hint);font-weight:600}
+#toast{position:fixed;left:14px;right:14px;bottom:14px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;display:none;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+#modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:flex-end;justify-content:center;z-index:20}
+#modal .sheet{background:var(--bg);width:100%;max-width:640px;border-radius:18px 18px 0 0;padding:14px;max-height:86vh;overflow:auto}
+.hidden{display:none!important}
+.hint{color:var(--hint);font-size:13px;margin-top:8px}
+</style>
+</head>
+<body>
+<header>
+  <div><h1>🚀 Marvel Bot Host</h1><div class="sub" id="who">Loading…</div></div>
+  <button id="logout" class="hidden" style="border:0;border-radius:10px;padding:8px 10px;background:var(--line);color:var(--text)">Sign out</button>
+</header>
+
+<!-- sign in (browser admin with password) -->
+<section id="login" class="hidden card stack">
+  <div class="name">Admin sign-in</div>
+  <div class="hint">Open the panel from the bot in Telegram for the normal view. Admins can also sign in here with the admin password.</div>
+  <input id="pw" type="password" placeholder="Admin password" autocomplete="current-password">
+  <button id="loginBtn" class="wide primary">Sign in</button>
+  <div id="loginErr" class="hint" style="color:var(--bad)"></div>
+</section>
+
+<nav id="tabs" class="hidden">
+  <button data-tab="mine" class="on">My bots</button>
+  <button data-tab="admin" id="tabAdmin" class="hidden">Admin</button>
+</nav>
+
+<!-- customer panel -->
+<section id="mine" class="hidden"></section>
+
+<!-- admin panel -->
+<section id="admin" class="hidden"></section>
+
+<div id="modal"><div class="sheet">
+  <div class="row" style="margin-bottom:10px"><div class="name" id="logTitle">Logs</div><button id="closeLog" style="border:0;border-radius:10px;padding:8px 12px;background:var(--line);color:var(--text)">Close</button></div>
+  <pre id="logText">Loading…</pre>
+</div></div>
+
+<div id="toast"></div>
+
+<script>
+(function(){
+  "use strict";
+  const tg = (window.Telegram && window.Telegram.WebApp) || null;
+  if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} }
+  const state = { session: null, tab: "mine", timer: null };
+  const $ = (id) => document.getElementById(id);
+
+  function el(tag, attrs, kids) {
+    const n = document.createElement(tag);
+    if (attrs) for (const k in attrs) {
+      if (k === "class") n.className = attrs[k];
+      else if (k === "onclick") n.addEventListener("click", attrs[k]);
+      else if (k === "disabled") n.disabled = !!attrs[k];
+      else n.setAttribute(k, attrs[k]);
+    }
+    (kids || []).forEach((c) => n.appendChild(typeof c === "string" ? document.createTextNode(c) : c));
+    return n;
+  }
+  function toast(msg, bad) {
+    const t = $("toast"); t.textContent = msg; t.style.color = bad ? "var(--bad)" : "var(--text)";
+    t.style.display = "block"; clearTimeout(toast._t); toast._t = setTimeout(() => t.style.display = "none", 3200);
+  }
+  function scoreColor(s) { return s >= 80 ? "var(--ok)" : s >= 50 ? "var(--warn)" : "var(--bad)"; }
+  function bar(value, max) {
+    const pct = Math.max(0, Math.min(100, (value / (max || 100)) * 100));
+    const color = pct >= 90 ? "var(--bad)" : pct >= 70 ? "var(--warn)" : "var(--ok)";
+    return el("div", {class: "bar"}, [el("i", {style: "width:" + pct + "%;background:" + color}, [])]);
+  }
+
+  async function api(path, opts) {
+    opts = opts || {};
+    const headers = { "X-Requested-With": "panel" };
+    if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+    if (tg && tg.initData) headers["X-Init-Data"] = tg.initData;
+    const res = await fetch(path, { method: opts.method || "GET", headers: headers, credentials: "same-origin",
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined });
+    let data = {};
+    try { data = await res.json(); } catch (e) {}
+    if (!res.ok) throw new Error(data.error || ("Error " + res.status));
+    return data;
+  }
+
+  function showTab(tab) {
+    state.tab = tab;
+    document.querySelectorAll("nav button[data-tab]").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab));
+    $("mine").classList.toggle("hidden", tab !== "mine");
+    $("admin").classList.toggle("hidden", tab !== "admin");
+    refresh();
+  }
+
+  // ------------------------------------------------------------ customer panel
+  async function renderMine() {
+    const box = $("mine");
+    const data = await api("/app/api/bots");
+    box.textContent = "";
+    if (data.note) box.appendChild(el("div", {class: "card hint"}, [data.note]));
+    if (!data.bots || !data.bots.length) {
+      box.appendChild(el("div", {class: "card"}, [
+        el("div", {class: "name"}, ["No bots yet"]),
+        el("div", {class: "hint"}, ["1) Open the bot in Telegram and tap ➕ Add Bot. 2) Send your bot token. 3) Upload your files. 4) Tap Start."])
+      ]));
+      return;
+    }
+    data.bots.forEach((b) => {
+      const badge = b.running ? el("span", {class: "badge run"}, ["🟢 Running"])
+        : b.wanted ? el("span", {class: "badge warn"}, ["🟡 Down, retrying"])
+        : el("span", {class: "badge stop"}, ["🔴 Stopped"]);
+      const health = b.health === null || b.health === undefined ? null
+        : el("div", {class: "row", style: "margin-top:8px"}, [
+            el("span", {class: "sub"}, ["Health"]),
+            el("span", {class: "score", style: "color:" + scoreColor(b.health)}, [b.health + "/100"])]);
+      const checks = el("div", {class: "check"}, b.checklist.map((c) =>
+        el("div", null, [
+          el("span", null, [(c.ok ? "✅ " : c.required ? "❌ " : "⚪ ") + c.label]),
+          el("span", null, [c.detail])])));
+      const act = (action) => async () => {
+        try { await api("/app/api/bot/" + encodeURIComponent(b.id) + "/" + action, {method: "POST", body: {}}); toast("Done: " + action); renderMine(); }
+        catch (e) { toast(e.message, true); }
+      };
+      box.appendChild(el("div", {class: "card"}, [
+        el("div", {class: "row"}, [el("div", {class: "name"}, [b.name + (b.username ? "  @" + b.username : "")]), badge]),
+        health || el("span"),
+        checks,
+        el("div", {class: "btns"}, [
+          el("button", {class: "primary", onclick: act("start"), disabled: b.running || !b.ready}, ["▶ Start"]),
+          el("button", {onclick: act("restart"), disabled: !b.running}, ["🔁 Restart"]),
+          el("button", {onclick: act("stop"), disabled: !b.running && !b.wanted}, ["⏹ Stop"])]),
+        el("button", {class: "logs-btn", onclick: () => openLogs(b)}, ["📋 Logs"]),
+        b.ready ? el("span") : el("div", {class: "hint"}, ["Finish the ❌ items to start this bot."])
+      ]));
+    });
+  }
+
+  async function openLogs(bot) {
+    $("logTitle").textContent = "Logs · " + bot.name;
+    $("logText").textContent = "Loading…";
+    $("modal").style.display = "flex";
+    try { const d = await api("/app/api/bot/" + encodeURIComponent(bot.id) + "/logs"); $("logText").textContent = d.logs; }
+    catch (e) { $("logText").textContent = e.message; }
+  }
+
+  // ------------------------------------------------------------ admin panel
+  async function renderAdmin() {
+    const box = $("admin");
+    const d = await api("/app/api/admin/overview");
+    const w = d.website;
+    box.textContent = "";
+    box.appendChild(el("div", {class: "card"}, [
+      el("div", {class: "sub"}, ["Website health"]),
+      el("div", {class: "row"}, [el("div", {class: "big", style: "color:" + scoreColor(w.score)}, [w.score + "/100"]),
+        el("span", {class: "badge " + (w.cloud ? "run" : "stop")}, [w.cloud ? "☁️ Cloud save on" : "☁️ Cloud save OFF"])]),
+      el("div", {class: "hint"}, ["CPU " + Math.round(w.cpu) + "%"]), bar(w.cpu, 100),
+      el("div", {class: "hint"}, ["RAM " + Math.round(w.mem) + "%"]), bar(w.mem, 100),
+      el("div", {class: "hint"}, ["Disk " + Math.round(w.disk) + "%"]), bar(w.disk, 100)
+    ]));
+    box.appendChild(el("div", {class: "grid2"}, [
+      el("div", {class: "card"}, [el("div", {class: "sub"}, ["Users"]), el("div", {class: "name"}, [String(d.users)])]),
+      el("div", {class: "card"}, [el("div", {class: "sub"}, ["Banned"]), el("div", {class: "name"}, [String(d.banned)])]),
+      el("div", {class: "card"}, [el("div", {class: "sub"}, ["Bots"]), el("div", {class: "name"}, [String(d.bots.length)])]),
+      el("div", {class: "card"}, [el("div", {class: "sub"}, ["Crash-looping"]), el("div", {class: "name"}, [String(d.crashing)])])
+    ]));
+    const rows = d.bots.map((b) => el("tr", null, [
+      el("td", null, [b.name + (b.username ? " @" + b.username : "")]),
+      el("td", null, [b.running ? "🟢" : "🔴"]),
+      el("td", {style: "color:" + scoreColor(b.health) + ";font-weight:700"}, [b.health + "/100"])]));
+    box.appendChild(el("div", {class: "card"}, [
+      el("div", {class: "name", style: "margin-bottom:8px"}, ["Bots (lowest health first)"]),
+      el("table", {class: "table"}, [el("tr", null, [el("th", null, ["Bot"]), el("th", null, ["Run"]), el("th", null, ["Health"])])].concat(rows))
+    ]));
+  }
+
+  // ------------------------------------------------------------ app flow
+  async function refresh() {
+    try {
+      if (state.tab === "admin") await renderAdmin(); else await renderMine();
+    } catch (e) {
+      toast(e.message, true);
+    }
+  }
+
+  async function start() {
+    let s;
+    try { s = await api("/app/api/session"); } catch (e) { s = { signed_in: false }; }
+    if (!s.signed_in) {
+      $("who").textContent = tg ? "Open this from the bot's 🖥 Panel button" : "Sign in";
+      $("login").classList.toggle("hidden", !s.admin_password_set);
+      $("tabs").classList.add("hidden");
+      $("mine").classList.add("hidden"); $("admin").classList.add("hidden");
+      $("logout").classList.add("hidden");
+      return;
+    }
+    state.session = s;
+    $("login").classList.add("hidden");
+    $("tabs").classList.remove("hidden");
+    $("logout").classList.toggle("hidden", s.via !== "password");
+    $("who").textContent = (s.via === "password" ? "Admin (browser)" : (s.name || "Signed in")) + (s.admin ? " · admin" : "");
+    $("tabAdmin").classList.toggle("hidden", !s.admin);
+    showTab(state.tab);
+    clearInterval(state.timer);
+    state.timer = setInterval(refresh, 15000);
+  }
+
+  $("loginBtn").addEventListener("click", async () => {
+    $("loginErr").textContent = "";
+    try { await api("/app/api/login", {method: "POST", body: {password: $("pw").value}}); $("pw").value = ""; state.tab = "admin"; start(); }
+    catch (e) { $("loginErr").textContent = e.message; }
+  });
+  $("pw").addEventListener("keydown", (ev) => { if (ev.key === "Enter") $("loginBtn").click(); });
+  $("logout").addEventListener("click", async () => { try { await api("/app/api/logout", {method: "POST", body: {}}); } catch (e) {} start(); });
+  $("closeLog").addEventListener("click", () => { $("modal").style.display = "none"; });
+  document.querySelectorAll("nav button[data-tab]").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+
+  start();
+})();
+</script>
+</body>
+</html>

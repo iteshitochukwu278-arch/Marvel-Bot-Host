@@ -18,7 +18,7 @@ import signal
 from datetime import datetime, timedelta
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command, CommandObject
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile, BufferedInputFile
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile, BufferedInputFile, WebAppInfo
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiohttp import web
 import aiohttp
@@ -27,6 +27,7 @@ from pathlib import Path
 from dotenv import load_dotenv, dotenv_values
 from persistence import Persistence
 from customer_dbs import CustomerDBs, load_servers_from_env, LABELS, EMOJI
+import webapp
 from bot_fleet import BotFleet, FleetError, RUNTIME_LABELS
 from guides import CUSTOMER_PAGES, ADMIN_PAGES
 
@@ -62,6 +63,7 @@ UPDATE_CHANNEL = (os.getenv('UPDATE_CHANNEL') or '').strip()
 
 BASE_DIR = Path(__file__).parent.absolute()
 UPLOAD_BOTS_DIR = BASE_DIR / 'upload_bots'
+WEBAPP_URL = os.getenv('WEBAPP_URL', '').strip()   # https://<your-host>/app  (enables the 🖥 Open panel button)
 IROTECH_DIR = BASE_DIR / 'inf'
 DATABASE_PATH = IROTECH_DIR / 'bot_data.db'
 
@@ -337,6 +339,7 @@ def _contact_row():
 def get_main_keyboard(user_id):
     rows = [
         *_updates_row(),
+        *([[InlineKeyboardButton(text="🖥 Open panel", web_app=WebAppInfo(url=WEBAPP_URL))]] if WEBAPP_URL else []),
         [InlineKeyboardButton(text="➕ Add Bot", callback_data="fleet_add"),
          InlineKeyboardButton(text="🤖 My Bots", callback_data="fleet_list")],
         [InlineKeyboardButton(text="📘 Guide", callback_data="gd:c:idx"),
@@ -399,6 +402,251 @@ def build_welcome_text(user_id: int, full_name: str) -> str:
 3️⃣ Tap ▶️ <b>Start</b> — your bot is live
 
 Need all commands? Tap 📜 <b>Commands</b> below 👇{updates_line}{FOOTER}"""
+
+# ------------------------------------------------------------------ guided screens (single router)
+# Every old menu entry (legacy dashboard, old statistics, old upload list, old terminal, old backup/database
+# screens) is answered here, BEFORE the legacy handlers below, so customers only ever see these screens.
+
+def _steps_screen(title, intro, steps, rows):
+    lines = [_hdr("🧭", title)]
+    if intro: lines.append(intro + "\n")
+    lines += [f"<b>Step {i}</b> · {s}" for i, s in enumerate(steps, 1)]
+    return "\n".join(lines) + FOOTER, _kb(rows)
+
+GUIDE_SCREENS = {
+    "gq:menu": ("WHAT DO YOU WANT TO DO?", "Choose one. I will show you the steps.", None, [
+        [InlineKeyboardButton(text="➕ Host a new bot", callback_data="gq:host"),
+         InlineKeyboardButton(text="📤 Upload or change files", callback_data="gq:upload")],
+        [InlineKeyboardButton(text="▶️ Start or stop a bot", callback_data="gq:run"),
+         InlineKeyboardButton(text="🩺 My bot is not working", callback_data="gq:fix")],
+        [InlineKeyboardButton(text="📈 Check speed and usage", callback_data="gq:speed")],
+        [InlineKeyboardButton(text="🏠 Home", callback_data="back_to_main")]]),
+    "gq:host": ("HOST A NEW BOT", None,
+        ["Open @BotFather, send /newbot (or /mybots for an existing bot) and copy the token.",
+         "Tap ➕ Add Bot and paste the token here. I check it and delete your message.",
+         "Choose the language: Python or Node.js.",
+         "Upload your files, or one ZIP of the whole bot.",
+         "Tap ▶️ Start. The card shows ✅ when it is live."], [
+        [InlineKeyboardButton(text="➕ Add Bot", callback_data="fleet_add"),
+         InlineKeyboardButton(text="🤖 My Bots", callback_data="fleet_list")],
+        [InlineKeyboardButton(text="🔙 Back", callback_data="gq:menu")]]),
+    "gq:upload": ("UPLOAD OR CHANGE FILES", None,
+        ["Open 🤖 My Bots and choose the bot.",
+         "Tap 📤 Upload (new file) or 📂 Files (change a file).",
+         "Send the file, a ZIP, or paste the new text. Your message is deleted once it is saved."], [
+        [InlineKeyboardButton(text="📤 Upload now", callback_data="menu_upload"),
+         InlineKeyboardButton(text="🤖 My Bots", callback_data="fleet_list")],
+        [InlineKeyboardButton(text="🔙 Back", callback_data="gq:menu")]]),
+    "gq:run": ("START OR STOP A BOT", None,
+        ["Open 🤖 My Bots and choose the bot.",
+         "Tap ▶️ Start, ⏹ Stop or 🔁 Restart.",
+         "Start needs ✅ for Language and Main file on the card. If not, the card tells you what is missing."], [
+        [InlineKeyboardButton(text="🤖 My Bots", callback_data="fleet_list")],
+        [InlineKeyboardButton(text="🔙 Back", callback_data="gq:menu")]]),
+    "gq:fix": ("MY BOT IS NOT WORKING", None,
+        ["Open the bot in 🤖 My Bots and check the ❌ items on its card.",
+         "Tap 📋 Logs. The last lines show the error.",
+         "Fix the file (✏️ Edit / Replace) or the variables (🔑 Environment), then tap 🔁 Restart."], [
+        [InlineKeyboardButton(text="🤖 My Bots", callback_data="fleet_list")],
+        [InlineKeyboardButton(text="🔙 Back", callback_data="gq:menu")]]),
+    "gq:speed": ("SPEED AND USAGE", None,
+        ["Open 🤖 My Bots and choose the bot.",
+         "The card shows its RAM, CPU and disk use, and its uptime."], [
+        [InlineKeyboardButton(text="📈 Pick a bot", callback_data="bot_speed"),
+         InlineKeyboardButton(text="🤖 My Bots", callback_data="fleet_list")],
+        [InlineKeyboardButton(text="🔙 Back", callback_data="gq:menu")]]),
+}
+
+async def _show_guide(callback, key):
+    if key == "gq:menu":
+        title, intro, _, rows = GUIDE_SCREENS[key]
+        text = _hdr("🧭", title) + (intro + "\n" if intro else "") + "Pick one below 👇" + FOOTER
+        kb = _kb(rows)
+    else:
+        title, intro, steps, rows = GUIDE_SCREENS[key]
+        text, kb = _steps_screen(title, intro, steps, rows)
+    await _show(callback.message, text, kb)
+    await callback.answer()
+
+async def _account_screen(callback):
+    uid = callback.from_user.id
+    plan = fleet.plan_summary(uid)
+    bots = fleet.list_bots(uid)
+    running = sum(1 for b in bots if fleet.is_running(b['id']))
+    text = (_hdr("📊", "MY ACCOUNT") +
+            f"🤖 Bots: <b>{len(bots)}</b> / {plan['bot_limit']}\n"
+            f"🟢 Running now: <b>{running}</b>\n"
+            f"{_plan_line(plan)}\n\n"
+            "Open a bot in 🤖 My Bots to see its speed, logs and files." + FOOTER)
+    await _show(callback.message, text, _kb([
+        [InlineKeyboardButton(text="🤖 My Bots", callback_data="fleet_list"),
+         InlineKeyboardButton(text="➕ Add Bot", callback_data="fleet_add")],
+        [InlineKeyboardButton(text="🏠 Home", callback_data="back_to_main")]]))
+    await callback.answer()
+
+async def _terminal_screen(callback):
+    text, kb = _steps_screen("SEE WHAT YOUR BOT IS DOING", "Hosted bots do not get a shell. Their logs show everything they print.",
+        ["Open 🤖 My Bots and choose the bot.", "Tap 📋 Logs to see the latest output and errors."], [
+        [InlineKeyboardButton(text="🤖 My Bots", callback_data="fleet_list")],
+        [InlineKeyboardButton(text="🔙 Back", callback_data="gq:menu")]])
+    await _show(callback.message, text, kb)
+    await callback.answer()
+
+GUIDED_CALLBACKS = {
+    "show_commands": "gq:menu", "show_help": "gq:menu", "help_info": "gq:menu",
+    "all_features": "gq:menu", "my_favorites": "gq:menu", "search_files": "gq:menu",
+}
+
+@dp.callback_query(F.data.in_(set(GUIDE_SCREENS) | set(GUIDED_CALLBACKS)))
+async def guided_screen_router(callback: types.CallbackQuery):
+    key = GUIDED_CALLBACKS.get(callback.data, callback.data)
+    await _show_guide(callback, key)
+
+@dp.callback_query(F.data.in_({"upload_file", "menu_upload"}))
+async def guided_upload_router(callback: types.CallbackQuery):
+    await menu_upload_callback(callback)
+
+@dp.callback_query(F.data.in_({"check_files", "menu_files"}))
+async def guided_files_router(callback: types.CallbackQuery):
+    await _pick_bot(callback, "fleet_files", "see files of")
+
+@dp.callback_query(F.data == "bot_speed")
+async def guided_speed_router(callback: types.CallbackQuery):
+    await _pick_bot(callback, "fleet_manage", "check the speed of")
+
+@dp.callback_query(F.data.in_({"statistics", "get_premium"}))
+async def guided_account_router(callback: types.CallbackQuery):
+    await _account_screen(callback)
+
+@dp.callback_query(F.data == "terminal_help")
+async def guided_terminal_router(callback: types.CallbackQuery):
+    await _terminal_screen(callback)
+
+@dp.callback_query(F.data == "my_backup")
+async def guided_backup_router(callback: types.CallbackQuery):
+    await _pick_bot(callback, "fleet_backup", "back up")
+
+@dp.callback_query(F.data == "my_database")
+async def guided_database_router(callback: types.CallbackQuery):
+    await _pick_bot(callback, "fdb", "open the database of")
+
+@dp.message(Command("help", "term", "search"))
+async def guided_help_command(message: types.Message):
+    text, kb = _steps_screen("HELP", None, ["Tap 🧭 below to pick what you want to do."],
+                             [[InlineKeyboardButton(text="🧭 What do you want to do?", callback_data="gq:menu")]])
+    await message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+@dp.message(Command("backup", "mydb"))
+async def guided_backup_command(message: types.Message):
+    text, kb = _steps_screen("BACKUP AND DATABASE", "Pick the bot first, then its 💾 Backup or 🗄️ Database button.",
+        ["Open 🤖 My Bots and choose the bot.", "Tap 💾 Backup or 🗄️ Database on its card."],
+        [[InlineKeyboardButton(text="🤖 My Bots", callback_data="fleet_list")]])
+    await message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+# ------------------------------------------------------------------ admin: health scores (0-100)
+def _grade(score):
+    if score >= 80: return "🟢", "Healthy"
+    if score >= 50: return "🟡", "Needs attention"
+    return "🔴", "At risk"
+
+def _website_health():
+    """Website health 0-100: cloud save 25 · CPU 25 · memory 25 · disk 25 (headroom counts)."""
+    parts = {}
+    cloud = bool(persist.enabled and persist._restore_ok)
+    parts['cloud save'] = 25 if cloud else 0
+    try:
+        import psutil
+        cpu = psutil.cpu_percent(interval=None)
+        mem = psutil.virtual_memory().percent
+        disk = psutil.disk_usage(str(BASE_DIR)).percent
+    except Exception:
+        cpu = mem = disk = 50.0
+    parts['cpu headroom'] = round((100 - cpu) * 0.25, 1)
+    parts['memory headroom'] = round((100 - mem) * 0.25, 1)
+    parts['disk headroom'] = round((100 - disk) * 0.25, 1)
+    return {'score': int(round(sum(parts.values()))), 'parts': parts, 'cpu': cpu, 'mem': mem, 'disk': disk, 'cloud': cloud}
+
+def _all_bot_health():
+    rows = []
+    try:
+        with fleet._conn() as c:
+            ids = [(r['id'], r['name'], r['username'], r['owner_id']) for r in c.execute('SELECT id,name,username,owner_id FROM hosted_bots').fetchall()]
+    except Exception:
+        ids = []
+    for bid, name, username, owner in ids:
+        try:
+            h = fleet.health_score(bid)
+        except Exception:
+            h = {'score': 0, 'parts': {}}
+        icon, label = _grade(h['score'])
+        rows.append({'id': bid, 'name': name, 'username': username, 'owner': owner, 'score': h['score'], 'icon': icon, 'label': label})
+    rows.sort(key=lambda r: r['score'])
+    return rows
+
+def _health_summary():
+    site = _website_health()
+    bots = _all_bot_health()
+    return {'website': site, 'bots': bots, 'average': int(round(sum(b['score'] for b in bots) / len(bots))) if bots else None}
+
+def _admin_home_text(uid):
+    site = _website_health()
+    bots = _all_bot_health()
+    running = sum(1 for b in bots if fleet.is_running(b['id']))
+    try:
+        with fleet._conn() as c:
+            crash = c.execute("SELECT COUNT(*) FROM hosted_bots WHERE status='crashloop'").fetchone()[0]
+    except Exception:
+        crash = 0
+    icon, label = _grade(site['score'])
+    return (_hdr("🛠", "ADMIN HOME") +
+            f"{icon} <b>Website health: {site['score']}/100</b> · {label}\n"
+            f"🤖 Bots: <b>{len(bots)}</b> · 🟢 running <b>{running}</b> · 🟡 crash-looping <b>{crash}</b>\n"
+            f"👥 Users: <b>{len(active_users)}</b> · 🚫 Banned: <b>{len(banned_users)}</b>\n"
+            f"☁️ Cloud save: {'on' if site['cloud'] else '<b>OFF</b> (data is lost on redeploy)'}\n\n"
+            "Pick a section below 👇" + FOOTER)
+
+def _admin_kb():
+    return _kb([
+        [InlineKeyboardButton(text="🩺 Health", callback_data="admin_health"),
+         InlineKeyboardButton(text="🤖 Fleet Bots", callback_data="admin_fleet_list")],
+        [InlineKeyboardButton(text="👥 Users", callback_data="admin_total_users_simple"),
+         InlineKeyboardButton(text="📣 Broadcast", callback_data="broadcast")],
+        [InlineKeyboardButton(text="📝 Logs", callback_data="admin_view_logs"),
+         InlineKeyboardButton(text="🗄️ DB Servers", callback_data="admin_dbstats")],
+        [InlineKeyboardButton(text="📖 Admin Guide", callback_data="gd:a:idx"),
+         InlineKeyboardButton(text="🔄 Refresh", callback_data="admin_panel")],
+        [InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]])
+
+@dp.callback_query(F.data.in_({"admin_panel", "admin_health"}))
+async def admin_guided_router(callback: types.CallbackQuery):
+    uid = callback.from_user.id
+    if uid not in admin_ids:
+        await callback.answer("❌ Admin access required!", show_alert=True); return
+    if callback.data == "admin_panel":
+        await _show(callback.message, _admin_home_text(uid), _admin_kb())
+        await callback.answer(); return
+    h = await asyncio.to_thread(_health_summary)
+    site = h['website']
+    icon, label = _grade(site['score'])
+    lines = [_hdr("🩺", "HEALTH · 0 to 100")]
+    lines.append(f"{icon} <b>Website: {site['score']}/100</b> · {label}")
+    lines.append(f"<code>{_bar(site['cpu'], 100)}</code> CPU {site['cpu']:.0f}%")
+    lines.append(f"<code>{_bar(site['mem'], 100)}</code> RAM {site['mem']:.0f}%")
+    lines.append(f"<code>{_bar(site['disk'], 100)}</code> Disk {site['disk']:.0f}%")
+    lines.append(f"☁️ Cloud save: {'on' if site['cloud'] else 'OFF'}\n")
+    if h['bots']:
+        lines.append(f"<b>Bots</b> · average {h['average']}/100 (lowest first)")
+        for b in h['bots'][:20]:
+            lines.append(f"{b['icon']} {html.escape(b['name'])} · @{html.escape(b['username'])} · <b>{b['score']}/100</b>")
+        if len(h['bots']) > 20: lines.append(f"… and {len(h['bots'])-20} more")
+    else:
+        lines.append("No bots yet.")
+    lines.append("\n<i>Score = uptime 40 · stability 30 · status 20 · setup 10 for each bot. "
+                 "Website = cloud save 25 · CPU, memory, disk headroom 25 each.</i>")
+    await _show(callback.message, "\n".join(lines) + FOOTER, _kb([
+        [InlineKeyboardButton(text="🔄 Refresh", callback_data="admin_health"),
+         InlineKeyboardButton(text="🛠 Admin home", callback_data="admin_panel")]]))
+    await callback.answer()
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
@@ -529,17 +777,15 @@ async def callback_admin_fact(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "back_to_main")
 async def callback_back_to_main(callback: types.CallbackQuery):
+    """Main Menu = the same home screen as /start (one standard layout everywhere)."""
     user_id = callback.from_user.id
-    
-    welcome_text = f"""🏠 <b>MAIN MENU</b>
-━━━━━━━━━━━━━━━━━━
-
-👤 {callback.from_user.full_name}
-🆔 <code>{user_id}</code>
-🤖 Bots: <b>{len(fleet.list_bots(user_id))}</b>
-
-Pick an option below 👇{FOOTER}"""
-    await callback.message.edit_text(welcome_text, reply_markup=get_main_keyboard(user_id), parse_mode="HTML")
+    try:
+        await callback.message.edit_text(build_welcome_text(user_id, callback.from_user.full_name),
+                                         reply_markup=get_main_keyboard(user_id), parse_mode="HTML")
+    except TelegramBadRequest as e:
+        if "not modified" not in str(e).lower():
+            await callback.message.answer(build_welcome_text(user_id, callback.from_user.full_name),
+                                          reply_markup=get_main_keyboard(user_id), parse_mode="HTML")
     await callback.answer()
 
 @dp.callback_query(F.data == "upload_file")
@@ -593,6 +839,13 @@ async def callback_upload_file(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "check_files")
 async def callback_check_files(callback: types.CallbackQuery):
+    """'Old Files' everywhere now opens My Bots: one place for files, no stale list."""
+    await _send_fleet_list(callback.message, callback.from_user.id)
+    await callback.answer()
+
+@dp.callback_query(F.data == "legacy_archive")
+async def callback_legacy_archive(callback: types.CallbackQuery):
+    """Read-only archive of old-style files (kept for reference only)."""
     user_id = callback.from_user.id
     files = user_files.get(user_id, [])
     
@@ -706,7 +959,7 @@ To search, use:
 """
     
     back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🗂 Old Files", callback_data="check_files")],
+        [InlineKeyboardButton(text="📂 My Files", callback_data="check_files")],
         [InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
     ])
     
@@ -1033,7 +1286,7 @@ async def callback_file_info(callback: types.CallbackQuery):
                               callback_data=(f"stop_script:{user_id}_{file_name}" if _is_running(user_id, file_name)
                                              else f"run_script:{file_name}")),
          InlineKeyboardButton(text="🗑️ Delete", callback_data=f"delete_file:{file_name}")],
-        [InlineKeyboardButton(text="🗂 Old Files", callback_data="check_files"),
+        [InlineKeyboardButton(text="📂 My Files", callback_data="check_files"),
          InlineKeyboardButton(text="🏠 Home", callback_data="back_to_main")]
     ])
     
@@ -1078,7 +1331,7 @@ def _stage_keyboard(user_id):
         for n in runnable:
             rows.append([InlineKeyboardButton(text=f"🚀 Deploy {n[:20]}", callback_data=f"deploy:{n}")])
         rows.append([InlineKeyboardButton(text="🚀 Deploy all", callback_data="deploy_all")])
-    rows.append([InlineKeyboardButton(text="🗂 Old Files", callback_data="check_files"),
+    rows.append([InlineKeyboardButton(text="📂 My Files", callback_data="check_files"),
                  InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -1419,10 +1672,6 @@ async def _send_fleet_list(message, uid):
     rows.append([InlineKeyboardButton(text="➕ Add bot", callback_data="fleet_add")])
     text = (_hdr("🤖", "MY BOTS") + f"🤖 {plan['bots_used']} / {plan['bot_limit']} bots · {_plan_line(plan)}\n\n" +
             ("\n".join(lines) + "\n\nTap a bot to manage it." if bots else "No bots yet. Tap ➕ Add bot and paste your bot token."))
-    legacy = len(user_files.get(uid, []))
-    if legacy:
-        text += f"\n\n🗂 You also have <b>{legacy}</b> old-style file(s). To move one to the new system: ➕ Add bot, then upload that file into the bot."
-        rows.append([InlineKeyboardButton(text=f"🗂 Old files ({legacy})", callback_data="check_files")])
     await _show(message, text + FOOTER, _kb(rows))
 
 @dp.callback_query(F.data == "fleet_add")
@@ -1963,7 +2212,11 @@ async def _pick_bot(callback, action, verb):
         await callback.answer(); return
     if len(bots) == 1:
         if action == "fleet_upload": await _ask_fleet_upload(callback, bots[0]['id'])
-        else: await _show_fleet_files(callback, bots[0]['id'])
+        elif action == "fleet_files": await _show_fleet_files(callback, bots[0]['id'])
+        else:
+            text, kb = await _bot_card(uid, bots[0]['id'])
+            await _show(callback.message, text, kb)
+            await callback.answer()
         return
     rows = [[InlineKeyboardButton(text=f"🤖 {b['name']} (@{b['username']})", callback_data=f"{action}:{b['id']}")] for b in bots]
     await _show(callback.message, f"Which bot do you want to {verb}?", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
@@ -2006,13 +2259,15 @@ async def fleet_start_callback(callback: types.CallbackQuery):
         return
     try: result=await asyncio.to_thread(fleet.start,uid,bid)
     except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    await _persist_now(0)
     await callback.answer(f"🟢 Started · PID {result['pid']} · {datetime.now().strftime('%H:%M')}")
     await _refresh_card(callback, bid)
 
 @dp.callback_query(F.data.startswith("fleet_stop:"))
 async def fleet_stop_callback(callback: types.CallbackQuery):
-    try: fleet.stop(callback.from_user.id,callback.data.split(":",1)[1])
+    try: await asyncio.to_thread(fleet.stop,callback.from_user.id,callback.data.split(":",1)[1])
     except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    await _persist_now(0)
     await callback.answer("⏹ Bot stopped")
     await _refresh_card(callback, callback.data.split(":",1)[1])
 
@@ -2020,6 +2275,7 @@ async def fleet_stop_callback(callback: types.CallbackQuery):
 async def fleet_restart_callback(callback: types.CallbackQuery):
     try: result=await asyncio.to_thread(fleet.restart,callback.from_user.id,callback.data.split(":",1)[1])
     except FleetError as e: await callback.answer(_friendly(e), show_alert=True); return
+    await _persist_now(0)
     await callback.answer("🔁 Bot restarted")
     await _refresh_card(callback, callback.data.split(":",1)[1])
 
@@ -2253,14 +2509,14 @@ async def callback_deploy(callback: types.CallbackQuery):
             kb = InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="🛑 Stop Script", callback_data=f"stop_script:{key}")],
                 [InlineKeyboardButton(text="📋 View Output", callback_data=f"view_log:{file_name}")],
-                [InlineKeyboardButton(text="🗂 Old Files", callback_data="check_files")]])
+                [InlineKeyboardButton(text="📂 My Files", callback_data="check_files")]])
             await note.edit_text(f"✅ <code>{html.escape(file_name)}</code> is running (PID {bot_scripts[key]['process'].pid}).\n"
-                                 f"You can stop it any time from 🗂 Old Files.", reply_markup=kb, parse_mode="HTML")
+                                 f"You can stop it any time from 📂 My Files.", reply_markup=kb, parse_mode="HTML")
             warn = customers.pop_error(user_id)
             if warn:
                 await callback.message.answer(warn)
         else:
-            await note.edit_text(f"❌ Could not start <code>{html.escape(file_name)}</code>. Check 📋 View Output in 🗂 Old Files.",
+            await note.edit_text(f"❌ Could not start <code>{html.escape(file_name)}</code>. Check 📋 View Output in 📂 My Files.",
                                  parse_mode="HTML")
     staged.pop(user_id, None)
 
@@ -2336,13 +2592,19 @@ async def _handle_fleet_document(message, document):
             await message.answer("\n".join(lines) + FOOTER, reply_markup=_fleet_kb(bid), parse_mode="HTML")
         else:
             was_running = fleet.is_running(bid)
-            await asyncio.to_thread(fleet.save_file, user_id, bid, file_name, data, restart=False)
-            if was_running or file_name.lower().endswith(('.py', '.js', '.mjs', '.cjs')):
+            saved_name, origin = await asyncio.to_thread(fleet.upload_name, user_id, bid, file_name)
+            await asyncio.to_thread(fleet.save_file, user_id, bid, saved_name, data, restart=False)
+            if was_running or saved_name.lower().endswith(('.py', '.js', '.mjs', '.cjs')):
                 status = await _fleet_apply(user_id, bid)
             else:
                 status = "Tap ▶️ Start in Manage bot when ready."
-            await message.answer(f"✅ Saved <code>{html.escape(file_name)}</code> to this bot.\n{status}" + FOOTER,
-                                 reply_markup=_fleet_kb(bid), parse_mode="HTML")
+            if origin:
+                head = (f"✅ Saved as <code>{html.escape(saved_name)}</code>.\n"
+                        f"ℹ️ <code>{html.escape(origin)}</code> already existed, so this is kept as a copy of it. "
+                        f"To overwrite the original instead, tap ✏️ Edit / Replace on it.")
+            else:
+                head = f"✅ Saved <code>{html.escape(saved_name)}</code> to this bot."
+            await message.answer(f"{head}\n{status}" + FOOTER, reply_markup=_fleet_kb(bid), parse_mode="HTML")
         await _persist_now(0)
     except FleetError as e:
         await message.answer(_friendly_html(e), parse_mode="HTML")
@@ -2483,7 +2745,7 @@ async def handle_document(message: types.Message):
                  InlineKeyboardButton(text="⭐ Add Favorite", callback_data=f"toggle_fav:{file_name}")],
                 [InlineKeyboardButton(text="ℹ️ File Info", callback_data=f"file_info:{file_name}"),
                  InlineKeyboardButton(text="🗑️ Delete", callback_data=f"delete_file:{file_name}")],
-                [InlineKeyboardButton(text="🗂 Old Files", callback_data="check_files"),
+                [InlineKeyboardButton(text="📂 My Files", callback_data="check_files"),
                  InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
             ])
         else:
@@ -2492,7 +2754,7 @@ async def handle_document(message: types.Message):
                  InlineKeyboardButton(text="⭐ Add Favorite", callback_data=f"toggle_fav:{file_name}")],
                 [InlineKeyboardButton(text="ℹ️ File Info", callback_data=f"file_info:{file_name}"),
                  InlineKeyboardButton(text="🗑️ Delete", callback_data=f"delete_file:{file_name}")],
-                [InlineKeyboardButton(text="🗂 Old Files", callback_data="check_files"),
+                [InlineKeyboardButton(text="📂 My Files", callback_data="check_files"),
                  InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
             ])
         
@@ -2715,7 +2977,7 @@ async def callback_run_script(callback: types.CallbackQuery):
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🛑 Stop Script", callback_data=f"stop_script:{script_key}")],
             [InlineKeyboardButton(text="📋 View Output", callback_data=f"view_log:{file_name}")],
-            [InlineKeyboardButton(text="🗂 Old Files", callback_data="check_files"),
+            [InlineKeyboardButton(text="📂 My Files", callback_data="check_files"),
              InlineKeyboardButton(text="🏠 Home", callback_data="back_to_main")]
         ])
         await callback.message.answer(
@@ -2769,7 +3031,7 @@ async def callback_view_log(callback: types.CallbackQuery):
 
         back_keyboard = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🔄 Refresh", callback_data=f"view_log:{file_name}")],
-            [InlineKeyboardButton(text="🗂 Old Files", callback_data="check_files")]
+            [InlineKeyboardButton(text="📂 My Files", callback_data="check_files")]
         ])
         await callback.message.answer(text, reply_markup=back_keyboard, parse_mode="HTML")
         await callback.answer()
@@ -2928,7 +3190,7 @@ Please wait...
 """
         
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🗂 Old Files", callback_data="check_files"),
+            [InlineKeyboardButton(text="📂 My Files", callback_data="check_files"),
              InlineKeyboardButton(text="🏠 Main Menu", callback_data="back_to_main")]
         ])
         
@@ -3926,7 +4188,7 @@ def _collect():
     except Exception:
         ram = 0
     up = now - BOT_START_TIME
-    return {'total_users': len(active_users), 'banned': len(banned_users), 'admins': len(admin_ids),
+    return {'health': _health_summary(), 'total_users': len(active_users), 'banned': len(banned_users), 'admins': len(admin_ids),
             'total_files': sum(len(f) for f in user_files.values()), 'running_now': len(running),
             'uploads': bot_stats.get('total_uploads', 0), 'downloads': bot_stats.get('total_downloads', 0),
             'runs': bot_stats.get('total_runs', 0), 'locked': bot_locked,
@@ -4126,7 +4388,7 @@ const card=(l,n)=>`<div class="card"><div class="n">${esc(n)}</div><div class="l
 function bots(){return `<div class="box wrap"><table><tr><th>User</th><th>File</th><th>Type</th><th>Start</th><th></th></tr>`+(D.running.map(r=>`<tr><td>${r.owner}</td><td>${esc(r.file)}</td><td>${esc(r.type)}</td><td>${esc(r.since)}</td><td><button class="a r" onclick='act({action:"stop_script",key:${JSON.stringify(r.key)}})'>Stop</button></td></tr>`).join('')||'<tr><td colspan=5>No bots running</td></tr>')+`</table></div>`}
 function render(){if(!D)return;const T={over:'Overview',bots:'Running Bots',files:'All Files',users:'Users',cast:'Broadcast',set:'Settings'};$('ttl').textContent=T[P];
 $('st').textContent=(D.locked?'🔒 Maintenance mode':'✅ Bot active')+' • uptime '+D.uptime+' • auto-refresh 15s';let h='';
-if(P=='over'){const mx=Math.max(1,...D.joins7.map(x=>x[1])),tt=Math.max(1,...Object.values(D.types));
+if(P=='over'){const H=D.health||{website:{score:0,parts:{}},bots:[]};const hc=(x)=>x>=80?'#238636':x>=50?'#d29922':'#da3633';h+=`<div class="box"><b>Website health</b> <span style="font-size:26px;color:${hc(H.website.score)}">${H.website.score}/100</span><div class="sub">cloud save ${H.website.cloud?'on':'OFF'} · CPU ${H.website.cpu.toFixed(0)}% · RAM ${H.website.mem.toFixed(0)}% · disk ${H.website.disk.toFixed(0)}%</div></div>`+(H.bots.length?`<div class="box wrap"><table><tr><th>Bot</th><th>Owner</th><th>Health</th></tr>`+H.bots.map(b=>`<tr><td>${esc(b.name)} @${esc(b.username)}</td><td>${esc(b.owner)}</td><td style="color:${hc(b.score)}"><b>${b.score}/100</b></td></tr>`).join('')+`</table></div>`:'');const mx=Math.max(1,...D.joins7.map(x=>x[1])),tt=Math.max(1,...Object.values(D.types));
 h=`<div class="grid">${card('👥 Total Members',D.total_users)}${card('🆕 New today',D.new_today)}${card('🔥 Active 24h',D.active24)}${card('🟢 Bots running',D.running_now)}${card('📁 Files',D.total_files)}${card('🚫 Banned',D.banned)}${card('👑 Admins',D.admins)}${card('📤 Uploads',D.uploads)}${card('📥 Downloads',D.downloads)}${card('▶️ Script runs',D.runs)}${card('🧠 RAM MB',D.ram_mb)}${card('⚙️ CPU %',D.cpu)}</div>
 <div class="two"><div class="box"><b>📈 Naye members (7 din)</b><div class="bars">${D.joins7.map(x=>`<div class="bc"><i>${x[1]}</i><div class="bar" style="height:${8+x[1]/mx*80}px"></div><small>${x[0]}</small></div>`).join('')}</div></div>
 <div class="box"><b>🗂 File types</b>${Object.entries(D.types).map(([k,v])=>`<div class="hb"><span>${esc(k)}</span><div><div style="width:${v/tt*100}%"></div></div><em>${v}</em></div>`).join('')||'<p class="sub">No files yet</p>'}
@@ -4335,7 +4597,7 @@ async def _auto_run_after_upload(message, user_id, file_name):
         if warn:
             await message.answer(warn)
     else:
-        await note.edit_text(f"❌ Could not start <code>{html.escape(file_name)}</code>. Use ▶️ Run in 🗂 Old Files "
+        await note.edit_text(f"❌ Could not start <code>{html.escape(file_name)}</code>. Use ▶️ Run in 📂 My Files "
                              f"and check 📋 View Output.", parse_mode="HTML")
 
 async def _handle_special_upload(message, document, kind):
@@ -4830,7 +5092,12 @@ async def web_server():
     
     app.router.add_get('/', landing_page)
     app.router.add_get('/health', health)
-    app.router.add_get('/admin', admin_page)
+    app.router.add_get('/admin', lambda request: web.HTTPFound('/app'))   # old web dashboard: replaced by the panel
+    webapp.register(app, {
+        'fleet': fleet, 'bot_token': TOKEN, 'is_admin': lambda uid: uid in admin_ids,
+        'admin_password': os.getenv('ADMIN_PANEL_PASSWORD', ''),
+        'website_health': _website_health, 'user_count': lambda: len(active_users),
+        'banned_count': lambda: len(banned_users), 'save_now': lambda: _persist_now(0)})
     app.router.add_get('/admin/api', panel_api)
     app.router.add_post('/admin/action', panel_action)
     
@@ -4877,12 +5144,15 @@ async def main():
 
         # Render sends SIGTERM before a redeploy: save everything to MongoDB first
     async def _graceful_shutdown():
-        logger.info("Shutdown signal received - saving data to cloud storage...")
-        await asyncio.to_thread(persist.flush)
+        logger.info("Shutdown signal received - stopping bots and saving data to cloud storage...")
         try:
-            await asyncio.to_thread(fleet.close)
+            await asyncio.wait_for(asyncio.to_thread(fleet.close), timeout=20)
         except Exception as e:
             logger.warning(f"Fleet shutdown error: {e}")
+        try:
+            await asyncio.wait_for(asyncio.to_thread(persist.flush), timeout=15)
+        except Exception as e:
+            logger.warning(f"Final save error: {e}")
         await dp.stop_polling()
 
     loop = asyncio.get_running_loop()

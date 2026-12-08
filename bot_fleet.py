@@ -29,7 +29,7 @@ ENV_NAME_RE = re.compile(r'[A-Z][A-Z0-9_]{0,63}')
 SEND_MAX_BYTES = 50 * 1024 * 1024   # Telegram's limit for files a bot sends
 FILE_MAX_BYTES = 25 * 1024 * 1024
 # Main-file names, in order of preference, when a bot has several scripts.
-ENTRY_NAMES = ('bot.py', 'main.py', 'app.py', 'run.py', 'start.py', 'index.py', '__main__.py',
+ENTRY_NAMES = ('bot.py', 'boot.py', 'main.py', 'app.py', 'run.py', 'start.py', 'index.py', '__main__.py',
                'bot.js', 'index.js', 'main.js', 'app.js', 'server.js', 'bot.mjs', 'index.mjs')
 NOT_ENTRY = {'__init__.py', 'setup.py', 'config.py', 'settings.py', 'conftest.py', 'config.js'}
 RUNNABLE_SUFFIXES = ('.py', '.js', '.mjs', '.cjs')
@@ -40,6 +40,7 @@ class FleetError(Exception): pass
 
 class BotFleet:
     def __init__(self, root: Path, db_path: Path, secret: str, default_limit: int = 5):
+        self._retry = {}   # bot_id -> pending restore info
         if not secret or len(secret) < 16:
             raise ValueError("FLEET_SECRET must be at least 16 characters")
         self.root = Path(root).resolve()
@@ -104,6 +105,11 @@ class BotFleet:
             if 'github_url' not in bot_cols: c.execute('ALTER TABLE hosted_bots ADD COLUMN github_url TEXT')
             if 'github_branch' not in bot_cols: c.execute('ALTER TABLE hosted_bots ADD COLUMN github_branch TEXT')
             if 'restart_hour' not in bot_cols: c.execute('ALTER TABLE hosted_bots ADD COLUMN restart_hour INTEGER')
+            if 'want_running' not in bot_cols:
+                # Owner intent: 1 = keep this bot running (survives crashes, redeploys and failed restores).
+                # Only the owner/admin turning it on or off changes it.
+                c.execute('ALTER TABLE hosted_bots ADD COLUMN want_running INTEGER NOT NULL DEFAULT 0')
+                c.execute("UPDATE hosted_bots SET want_running=1 WHERE status IN ('running','crashloop')")
             if 'last_auto_restart' not in bot_cols: c.execute('ALTER TABLE hosted_bots ADD COLUMN last_auto_restart REAL')
             if 'up_seconds' not in bot_cols: c.execute('ALTER TABLE hosted_bots ADD COLUMN up_seconds REAL NOT NULL DEFAULT 0')
             if 'tracked_seconds' not in bot_cols: c.execute('ALTER TABLE hosted_bots ADD COLUMN tracked_seconds REAL NOT NULL DEFAULT 0')
@@ -132,7 +138,7 @@ class BotFleet:
                       (int(owner_id), suspended, bot_limit, time.time()))
         if suspended:
             for b in self.list_bots(int(owner_id)):
-                self.stop(int(owner_id), b['id'])
+                self.stop(int(owner_id), b['id'], intent=False)
 
     def set_plan(self, owner_id: int, plan_name: str, bot_limit: int, days: int):
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,32}',plan_name) or bot_limit < 1 or days < 1:
@@ -219,6 +225,20 @@ class BotFleet:
             rows = c.execute("SELECT db_slot,COUNT(*) AS n FROM hosted_bots WHERE db_slot IS NOT NULL AND db_slot!='' GROUP BY db_slot").fetchall()
         return {r['db_slot']: int(r['n']) for r in rows}
 
+    def bot_record(self, bot_id: str):
+        """Everything the panels show about one bot (no secrets)."""
+        with self._conn() as c:
+            row = c.execute('SELECT id,owner_id,name,username,status,disabled,want_running,runtime,db_slot '
+                            'FROM hosted_bots WHERE id=?', (bot_id,)).fetchone()
+        return dict(row) if row else None
+
+    def all_bots(self):
+        """Every hosted bot, for the admin panel (no secrets)."""
+        with self._conn() as c:
+            rows = c.execute('SELECT id,owner_id,name,username,status,disabled,want_running,runtime,db_slot '
+                             'FROM hosted_bots ORDER BY created_at').fetchall()
+        return [dict(r) for r in rows]
+
     def _bot_row(self, bot_id: str):
         with self._conn() as c:
             row = c.execute('SELECT runtime,db_slot FROM hosted_bots WHERE id=?', (bot_id,)).fetchone()
@@ -302,6 +322,39 @@ class BotFleet:
         if path.exists(): self._snapshot_file(bot_id, rel, path)
         tmp = path.with_name(path.name + '.uploading')
         tmp.write_bytes(data); os.replace(tmp, path)
+
+    _COPY_MARK_RE = re.compile(r'\s*\(\d+\)$|\s*-?\s*copy(\s*\d+)?$', re.IGNORECASE)
+
+    def upload_name(self, owner_id: int, bot_id: str, filename: str):
+        """Pick the name an uploaded file is saved under, in the bot's top folder.
+
+        - "boot.py" (not there yet)            -> boot.py
+        - "boot.py" again (boot.py exists)     -> boot2.py, then boot3.py ... (the original is never overwritten)
+        - "boot (1).py" / "boot copy.py"       -> a copy of boot.py -> boot2.py
+        - "boot2.py" (not there yet)           -> boot2.py
+        - "boot2.py" (already there)           -> boot3.py
+        Returns (saved_name, origin): origin is the name the file was copied from, or None.
+        """
+        self.get_bot(owner_id, bot_id)
+        name = os.path.basename(str(filename or '').replace('\\', '/')).strip() or 'file'
+        stem, dot, ext = name.rpartition('.') if '.' in name else (name, '', '')
+        ext_part = f'.{ext}' if dot else ''
+        existing = {f.lower() for f in self.files(owner_id, bot_id) if '/' not in f}
+        # 1) duplicate markers from phones/Telegram: "boot (1)", "boot copy"
+        root = self._COPY_MARK_RE.sub('', stem).strip() or stem
+        is_copy = root != stem
+        # 2) a number at the end, when the plain name is already there: "boot2" -> "boot"
+        digits = re.match(r'^(.*?[^\d\s])(\d+)$', root)
+        if digits and (digits.group(1) + ext_part).lower() in existing:
+            root = digits.group(1); is_copy = True
+        base_name = (root + ext_part) if is_copy else name
+        if base_name.lower() not in existing:
+            return base_name, None
+        # the base name is taken: count up from 2 on the root
+        counter_root = re.sub(r'\d+$', '', root) or root
+        n = 2
+        while f'{counter_root}{n}{ext_part}'.lower() in existing: n += 1
+        return f'{counter_root}{n}{ext_part}', base_name
 
     def save_file(self, owner_id: int, bot_id: str, filename: str, data: bytes, max_bytes=FILE_MAX_BYTES, restart=True):
         self._check_writable(owner_id, bot_id)
@@ -777,14 +830,18 @@ class BotFleet:
         try:
             proc = subprocess.Popen(cmd, **kwargs)
             if mode == 'subprocess':
-                self._pid_file(bot_id).write_text(str(proc.pid), encoding='utf-8')
+                try:
+                    self._pid_file(bot_id).parent.mkdir(parents=True, exist_ok=True)
+                    self._pid_file(bot_id).write_text(str(proc.pid), encoding='utf-8')
+                except OSError as e:
+                    log.warning(f'could not record pid for {bot_id}: {e}')
         except Exception:
             log.close()
             raise
         self.processes[bot_id] = proc
         self.logs[bot_id] = log
         with self._conn() as c:
-            c.execute("UPDATE hosted_bots SET status='running' WHERE id=?", (bot_id,))
+            c.execute("UPDATE hosted_bots SET status='running', want_running=1 WHERE id=?", (bot_id,))
         return proc
 
     def start(self, owner_id: int, bot_id: str, admin=False):
@@ -845,7 +902,9 @@ class BotFleet:
         try: pid_file.unlink()
         except OSError: pass
 
-    def stop(self, owner_id: int, bot_id: str, admin=False):
+    def stop(self, owner_id: int, bot_id: str, admin=False, intent=True):
+        """intent=True: the owner or admin chose to stop it (clears want_running).
+        intent=False: internal stop (restart, plan expiry, suspension): the bot stays wanted."""
         self.get_bot(owner_id, bot_id, admin=admin)
         with self._lock:
             mode = os.getenv('BOT_EXECUTION_MODE', 'docker').strip().lower()
@@ -872,11 +931,16 @@ class BotFleet:
             if log:
                 try: log.close()
                 except Exception: pass
-            with self._conn() as c: c.execute("UPDATE hosted_bots SET status='stopped' WHERE id=?", (bot_id,))
+            with self._conn() as c:
+                c.execute("UPDATE hosted_bots SET status='stopped', want_running=CASE WHEN ?=1 THEN 0 ELSE want_running END WHERE id=?",
+                          (1 if intent else 0, bot_id))
         return {'status':'stopped'}
 
     def _monitor(self):
         while not self._stop_event.wait(5):
+            if self._retry and not self._stop_event.is_set():
+                try: self._retry_due()
+                except Exception as e: log.error(f'retry loop: {e}')
             to_restart = []
             with self._lock:
                 for bot_id, proc in list(self.processes.items()):
@@ -898,7 +962,8 @@ class BotFleet:
                         except Exception: pass
                     with self._conn() as c:
                         row = c.execute('SELECT owner_id,disabled FROM hosted_bots WHERE id=?', (bot_id,)).fetchone()
-                        c.execute("UPDATE hosted_bots SET status='stopped' WHERE id=?", (bot_id,))
+                        if not self._stop_event.is_set():   # a shutdown is not a crash: keep the state for the next boot
+                            c.execute("UPDATE hosted_bots SET status='stopped' WHERE id=?", (bot_id,))
                     if not row or row['disabled'] or self._stop_event.is_set():
                         continue
                     now = time.time()
@@ -941,7 +1006,7 @@ class BotFleet:
     # ---------- restart, schedule, uptime, GitHub, plan summary ----------
     def restart(self, owner_id: int, bot_id: str, admin=False):
         self.get_bot(owner_id, bot_id, admin=admin)
-        self.stop(owner_id, bot_id, admin=admin)
+        self.stop(owner_id, bot_id, admin=admin, intent=False)
         return self.start(owner_id, bot_id, admin=admin)
 
     def set_schedule(self, owner_id: int, bot_id: str, hour):
@@ -955,6 +1020,20 @@ class BotFleet:
         self._check_writable(owner_id, bot_id)
         with self._conn() as c:
             c.execute('UPDATE hosted_bots SET github_url=?, github_branch=? WHERE id=?', (url, branch, bot_id))
+
+    def health_score(self, bot_id: str):
+        """Health of one bot, 0-100: uptime 40 · stability 30 · status 20 · setup 10."""
+        row = self._bot_row(bot_id)
+        parts = {}
+        up = self.uptime_percent(bot_id)
+        parts['uptime'] = round(0.4 * (70 if up is None else up), 1)          # new bots: neutral 70%
+        recent = [t for t in self._restart_history.get(bot_id, []) if time.time() - t < self.restart_window]
+        parts['stability'] = max(0, 30 - 10 * len(recent))                    # each recent crash costs 10
+        if self.is_running(bot_id): parts['status'] = 20
+        elif row.get('want_running'): parts['status'] = 5                     # wanted but down
+        else: parts['status'] = 15                                            # stopped on purpose
+        parts['setup'] = 10 if self._entry(self._bot_dir(bot_id), row.get('runtime')) else 0
+        return {'score': int(round(sum(parts.values()))), 'parts': parts}
 
     def uptime_percent(self, bot_id: str):
         """Share of hosted time the bot was alive (None until it has been tracked for a minute)."""
@@ -1016,17 +1095,44 @@ class BotFleet:
         return events
 
     def restore_running(self):
+        """Start again every bot the owner wants running. A failed start is retried in the background
+        (see _retry_due) instead of marking the bot stopped, so nothing is lost on a redeploy."""
         with self._conn() as c:
-            rows = c.execute("SELECT owner_id,id FROM hosted_bots WHERE status='running' AND disabled=0").fetchall()
+            rows = c.execute("SELECT owner_id,id FROM hosted_bots WHERE want_running=1 AND disabled=0").fetchall()
         restored = 0
+        now = time.time()
         for row in rows:
             try:
                 self.start(int(row['owner_id']), row['id'])
                 restored += 1
-            except Exception:
+            except Exception as e:
+                log.warning(f"Could not restore bot {row['id']} yet: {e}. Will retry.")
+                self._retry[row['id']] = {'owner': int(row['owner_id']), 'due': now + 60, 'tries': 1, 'error': str(e)}
                 with self._conn() as c:
-                    c.execute("UPDATE hosted_bots SET status='stopped' WHERE id=?", (row['id'],))
+                    c.execute("UPDATE hosted_bots SET status='error' WHERE id=?", (row['id'],))
         return restored
+
+    def _retry_due(self):
+        """Called by the monitor loop: retry bots whose restore failed (every minute, up to 20 tries)."""
+        now = time.time()
+        for bot_id, info in list(self._retry.items()):
+            if now < info['due']:
+                continue
+            try:
+                self.start(info['owner'], bot_id)
+                self._retry.pop(bot_id, None)
+                log.info(f"Bot {bot_id} restored after retry")
+            except FleetError as e:
+                if 'disabled' in str(e).lower() or 'suspended' in str(e).lower() or 'expired' in str(e).lower():
+                    self._retry.pop(bot_id, None)     # plan/admin state: not a transient failure, stop retrying
+                    continue
+                info['tries'] += 1; info['error'] = str(e); info['due'] = now + 60
+                if info['tries'] >= 20:
+                    self._retry.pop(bot_id, None)
+                    log.error(f"Bot {bot_id} could not be restored after 20 tries: {e}")
+            except Exception as e:
+                info['tries'] += 1; info['error'] = str(e); info['due'] = now + 60
+                if info['tries'] >= 20: self._retry.pop(bot_id, None)
 
     def close(self):
         """Host shutdown (e.g. a Render redeploy): stop the processes but KEEP each bot marked 'running',
